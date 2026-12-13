@@ -147,7 +147,7 @@ export default function WinnerScreen({
               <span className="text-sm font-medium text-[var(--text-primary)] truncate flex-1">
                 {p.name}
                 {p.id === meId && (
-                  <span className="text-[var(--text-muted)] ml-1.5">({t('lobby.you')})</span>
+                  <span className="text-[var(--text-muted)] ms-1.5">({t('lobby.you')})</span>
                 )}
               </span>
               <span className="text-lg font-bold tabular-nums" style={{ color: isWinner ? 'var(--gold)' : 'var(--text-primary)' }}>

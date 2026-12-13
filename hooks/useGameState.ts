@@ -98,6 +98,30 @@ function answeredMs(p: Player): number {
   return p.answered_at ? new Date(p.answered_at).getTime() : Number.POSITIVE_INFINITY;
 }
 
+/** Deterministic tie-break hash (FNV-1a) so exact timestamp ties do not always favor slot 0 (Host). */
+function tieBreakHash(seed: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function compareHardcoreOrder(
+  aId: string,
+  aMs: number,
+  bId: string,
+  bMs: number,
+  roundSeed: string,
+): number {
+  const aFinite = Number.isFinite(aMs);
+  const bFinite = Number.isFinite(bMs);
+  if (aFinite && bFinite && aMs !== bMs) return aMs - bMs;
+  if (aFinite !== bFinite) return aFinite ? -1 : 1;
+  return tieBreakHash(`${roundSeed}:${aId}`) - tieBreakHash(`${roundSeed}:${bId}`);
+}
+
 // -------------------------------------------------------
 // NETWORK RESILIENCE SETTINGS
 // -------------------------------------------------------
@@ -205,11 +229,19 @@ function answerBelongsToRound(
   mcMode: boolean,
   deadline: string | null,
   phaseDurationSec: number,
+  roundStartMs?: number | null,
 ): boolean {
   if (!hasAnswered(p, mcMode)) return false;
   if (!deadline || !p.answered_at) return false;
   const end = new Date(deadline).getTime();
-  const start = end - phaseDurationSec * 1000;
+  const computedStart = end - phaseDurationSec * 1000;
+  // In legacy modes where the deadline shrinks after the first answer, keep
+  // `start` anchored to the original round opening time so Round N-1 picks
+  // cannot bleed into Round N.
+  const start =
+    typeof roundStartMs === 'number' && Number.isFinite(roundStartMs)
+      ? Math.max(roundStartMs, computedStart)
+      : computedStart;
   const at = new Date(p.answered_at).getTime();
   // 2s slack each side for clock skew / shrink races.
   return at >= start - 2000 && at <= end + 2000;
@@ -256,7 +288,7 @@ export interface UseGameStateReturn {
   submitMCAnswer: (optionIndex: number) => Promise<void>;
   startGame: () => Promise<void>;
   updateTranscript: (text: string) => Promise<void>;
-  finishAnswer: (finalText?: string) => Promise<void>;
+  finishAnswer: (finalText?: string, opts?: { allowChecking?: boolean }) => Promise<void>;
   rematch: (newQuestions?: Question[]) => Promise<void>;
   voteRematch: () => Promise<void>;
 }
@@ -271,19 +303,27 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
   const [timeLeft, setTimeLeft] = useState(DEFAULT_ANSWER_SECONDS);
   const [timeLeftMs, setTimeLeftMs] = useState(DEFAULT_ANSWER_SECONDS * 1000);
 
-  const gameRef        = useRef<Game | null>(null);
-  const playersRef     = useRef<Player[]>([]);
-  const judgingRef     = useRef(false);
-  const actedDeadline  = useRef<string | null>(null);
-  const earlyDoneRef   = useRef<string | null>(null);
-  const shrunkDeadline = useRef<string | null>(null);
-  // The deadline of the round we've confirmed is "fresh" — i.e. we've seen
-  // the roster fully unanswered for it. Early-advance / first-answer logic
-  // is gated on this so leftover picks from the previous round (which clear
-  // a beat after the next question opens) can't instantly resolve it.
-  const roundReadyRef  = useRef<string | null>(null);
+  const gameRef            = useRef<Game | null>(null);
+  const playersRef         = useRef<Player[]>([]);
+  const removedRef         = useRef(false);
+  const judgingRef         = useRef(false);
+  const actedDeadline      = useRef<string | null>(null);
+  const earlyDoneRef       = useRef<string | null>(null);
+  const shrunkDeadline     = useRef<string | null>(null);
+  // Keyed by round index (not deadline) so legacy deadline shrinks don't break
+  // early-advance, and fast <100ms answers never block arming.
+  const roundReadyRef      = useRef<number | null>(null);
+  const roundStartMsRef    = useRef<{ qIdx: number; startMs: number } | null>(null);
+  const lockedMcRoundRef   = useRef<string | null>(null);
+  const lockedVoiceRoundRef = useRef<string | null>(null);
+  const mcPickChainRef     = useRef<Promise<void>>(Promise.resolve());
+  const voiceWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingMcWritesRef = useRef(0);
+  const pendingVoiceWritesRef = useRef(0);
 
   const me = players.find((p) => p.client_id === clientId) ?? null;
+
+  useEffect(() => { removedRef.current = removed; }, [removed]);
 
   // Track whether we ever held a seat; if it vanishes, try rejoin once → ban = removed.
   useEffect(() => {
@@ -299,7 +339,7 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
       if (cancelled) return;
       if (result.ok) {
         const list = await fetchPlayers(gameId);
-        setPlayers(list);
+        if (!cancelled && list !== null) setPlayers(list);
         return;
       }
       if (result.reason === 'banned') setRemoved(true);
@@ -315,34 +355,41 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
   // STALE-PICK GUARD: when a new round opens we bump
   // `current_question_index` in the games row and clear every player's
   // per-round state (mc_index, transcript, …) in a SEPARATE write — so they
-  // arrive as two independent realtime events. The new-question event almost
-  // always lands first, which would briefly render the fresh question with
-  // the PREVIOUS round's pick still highlighted (the "answer flashes for half
-  // a second" bug). To avoid it we OPTIMISTICALLY clear the per-round fields
-  // locally the instant the question index changes; the authoritative reset
-  // from the DB then confirms it a beat later.
+  // arrive as two independent realtime events. Optimistically clear local
+  // per-round fields on question change; authoritative DB reset confirms.
   // -------------------------------------------------------
   const lastRoundIndexRef = useRef<number | null>(null);
+  const currentQuestionIndex = game?.current_question_index ?? null;
   useEffect(() => {
-    if (!game) return;
-    const idx = game.current_question_index;
+    if (currentQuestionIndex === null) return;
     if (lastRoundIndexRef.current === null) {
-      lastRoundIndexRef.current = idx;
+      lastRoundIndexRef.current = currentQuestionIndex;
       return;
     }
-    if (idx !== lastRoundIndexRef.current) {
-      lastRoundIndexRef.current = idx;
+    if (currentQuestionIndex !== lastRoundIndexRef.current) {
+      lastRoundIndexRef.current = currentQuestionIndex;
       roundReadyRef.current = null;
+      roundStartMsRef.current = null;
+      lockedMcRoundRef.current = null;
+      lockedVoiceRoundRef.current = null;
       const cleared = playersRef.current.map(withClearedRound);
       playersRef.current = cleared;
       setPlayers(cleared);
     }
-  }, [game?.current_question_index]);
+  }, [currentQuestionIndex]);
+
+  // Clear one-shot Hardcore/Voice locks when a round finishes or a rematch
+  // returns to the lobby, so Q0 on a rematch is never blocked by Match 1.
+  const currentPhase = game?.phase ?? null;
+  useEffect(() => {
+    if (currentPhase === 'waiting' || currentPhase === 'result' || currentPhase === 'ended') {
+      lockedMcRoundRef.current = null;
+      lockedVoiceRoundRef.current = null;
+    }
+  }, [currentPhase]);
 
   // =======================================================
   // 1. Initial load + realtime subscriptions + tiered polling
-  //    Always poll (safety net for VPN / blocked Realtime), but slow
-  //    when channels are healthy and fast when they are not.
   // =======================================================
   useEffect(() => {
     let cancelled = false;
@@ -350,15 +397,28 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
     let pollIntervalMs = POLL_INTERVAL_HEALTHY_MS;
     let connectGraceDone = false;
 
+    // Reset per-game refs when navigating between /game/[id] routes without reload.
+    hadSeatRef.current = false;
+    judgingRef.current = false;
+    actedDeadline.current = null;
+    earlyDoneRef.current = null;
+    shrunkDeadline.current = null;
+    roundReadyRef.current = null;
+    roundStartMsRef.current = null;
+    lastRoundIndexRef.current = null;
+    lockedMcRoundRef.current = null;
+    lockedVoiceRoundRef.current = null;
+
     let gameHealth: ChannelHealth = 'connecting';
     let playersHealth: ChannelHealth = 'connecting';
 
-    syncServerClock();
-    const clockTimer = setInterval(() => { syncServerClock(); }, 30000);
+    void syncServerClock();
+    const clockTimer = setInterval(() => { void syncServerClock(); }, 30000);
 
     const refreshPlayers = async () => {
       const list = await fetchPlayers(gameId);
-      if (!cancelled) setPlayers(list);
+      // Keep last known roster on transient network error (list === null).
+      if (!cancelled && list !== null) setPlayers(list);
     };
 
     const syncFromServer = async () => {
@@ -457,16 +517,28 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
   // =======================================================
   // 2. JUDGE A VOICE ROUND — judges EVERY player's spoken answer
   //    independently and scores each correct one (+1). Runs on the ONE
-  //    client that won the answering→checking guard. Guarded on 'checking'.
+  //    client that won the answering→checking guard. Guarded on
+  //    (phase='checking', current_question_index, phase_deadline).
   // =======================================================
   const runVoiceCheck = useCallback(async () => {
     if (judgingRef.current) return;
     judgingRef.current = true;
     try {
+      // Short grace window so peers whose answering phase just timed out can
+      // flush their final auto-submit transcript to Supabase before judging.
+      await new Promise((r) => setTimeout(r, 450));
+      // Ensure any local in-flight voice submission has committed before fetchPlayers.
+      await voiceWriteChainRef.current.catch(() => {});
+
       const g = (await fetchGame(gameId)) ?? gameRef.current;
-      if (!g) return;
+      if (!g || g.phase !== 'checking') return;
       const roster = await fetchPlayers(gameId);
-      const question = g.questions[g.current_question_index];
+      if (roster === null) {
+        throw new Error('Failed to fetch players for voice check');
+      }
+      const qIdx = g.current_question_index;
+      const expectedDeadline = g.phase_deadline;
+      const question = g.questions[qIdx];
 
       const judge = async (transcript: string): Promise<boolean> => {
         if (!transcript || !transcript.trim()) return false;
@@ -474,6 +546,7 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
           const res = await fetch('/api/check-answer', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(10_000),
             body: JSON.stringify({
               question:         question?.question,
               correct_answer:   question?.correct_answer,
@@ -481,6 +554,7 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
               transcript,
             }),
           });
+          if (!res.ok) return false;
           const data = await res.json();
           return !!data.correct;
         } catch {
@@ -499,23 +573,31 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
       const anyCorrect = results.some((r) => r.correct);
 
       // HARDCORE: only the EARLIEST correct answer (by server-stamped
-      // answered_at) scores. REGULAR/legacy: every correct answer scores.
+      // answered_at, fair hash tie-break) scores. REGULAR/legacy: all score.
+      const roundSeed = `${gameId}:${qIdx}`;
       const winnerId =
         g.game_mode === 'hardcore'
-          ? results.filter((r) => r.correct).sort((a, b) => a.answeredAt - b.answeredAt)[0]?.id ?? null
+          ? results
+              .filter((r) => r.correct)
+              .sort((a, b) => compareHardcoreOrder(a.id, a.answeredAt, b.id, b.answeredAt, roundSeed))[0]?.id ?? null
           : null;
       const scores = (r: { id: string; correct: boolean }) =>
         g.game_mode === 'hardcore' ? r.id === winnerId : r.correct;
 
-      const won = await updateGameIfPhase(gameId, 'checking', {
-        phase: 'result',
-        answer_correct: anyCorrect,
-        last_points: anyCorrect ? 1 : 0,
-        phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
-      });
+      const won = await updateGameIfPhase(
+        gameId,
+        'checking',
+        {
+          phase: 'result',
+          answer_correct: anyCorrect,
+          last_points: anyCorrect ? 1 : 0,
+          phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
+        },
+        { expectedQuestionIndex: qIdx, expectedDeadline },
+      );
 
       if (won) {
-        await Promise.all(
+        await Promise.allSettled(
           results.map((r) =>
             updatePlayer(r.id, {
               correct: r.correct,
@@ -531,19 +613,28 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
 
   // =======================================================
   // 3. RESOLVE A MULTIPLE-CHOICE ROUND — score every correct pick (+1).
-  //    Re-fetches players so we use AUTHORITATIVE picks (a realtime
-  //    update may not have arrived locally yet). Guarded on 'question'.
+  //    Re-fetches players so we use AUTHORITATIVE picks. Guarded on
+  //    (phase='question', current_question_index, phase_deadline).
   // =======================================================
   const resolveMcRound = useCallback(async () => {
     const g = gameRef.current;
-    if (!g) return;
+    if (!g || g.phase !== 'question') return;
+    const qIdx = g.current_question_index;
+    const expectedDeadline = g.phase_deadline;
+    // Wait for any in-flight local MC pick to commit before reading authoritative DB picks.
+    await mcPickChainRef.current.catch(() => {});
     const roster = await fetchPlayers(gameId);
-    const q = g.questions[g.current_question_index];
+    if (roster === null) {
+      throw new Error('Failed to fetch players for MC resolution');
+    }
+    const q = g.questions[qIdx];
+    const roundStartMs =
+      roundStartMsRef.current?.qIdx === qIdx ? roundStartMsRef.current.startMs : null;
 
     // Ignore leftover picks from the previous round (answered_at outside
     // this question's window) — same guard as the early-advance ticker.
     const live = (p: Player) =>
-      answerBelongsToRound(p, true, g.phase_deadline, answerSeconds(g));
+      answerBelongsToRound(p, true, expectedDeadline, answerSeconds(g), roundStartMs);
 
     const correctOf = (p: Player) =>
       live(p) &&
@@ -551,24 +642,30 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
 
     const anyCorrect = roster.some(correctOf);
 
-    // HARDCORE: only the EARLIEST correct answer (by server-stamped
-    // answered_at) scores. REGULAR/legacy: every correct answer scores.
+    const roundSeed = `${gameId}:${qIdx}`;
     const winnerId =
       g.game_mode === 'hardcore'
-        ? roster.filter(correctOf).sort((a, b) => answeredMs(a) - answeredMs(b))[0]?.id ?? null
+        ? roster
+            .filter(correctOf)
+            .sort((a, b) => compareHardcoreOrder(a.id, answeredMs(a), b.id, answeredMs(b), roundSeed))[0]?.id ?? null
         : null;
     const scores = (p: Player) =>
       g.game_mode === 'hardcore' ? p.id === winnerId : correctOf(p);
 
-    const won = await updateGameIfPhase(gameId, 'question', {
-      phase: 'result',
-      answer_correct: anyCorrect,
-      last_points: anyCorrect ? 1 : 0,
-      phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
-    });
+    const won = await updateGameIfPhase(
+      gameId,
+      'question',
+      {
+        phase: 'result',
+        answer_correct: anyCorrect,
+        last_points: anyCorrect ? 1 : 0,
+        phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
+      },
+      { expectedQuestionIndex: qIdx, expectedDeadline },
+    );
 
     if (won) {
-      await Promise.all(
+      await Promise.allSettled(
         roster.map((p) =>
           updatePlayer(p.id, {
             correct: correctOf(p),
@@ -580,36 +677,53 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
   }, [gameId]);
 
   // =======================================================
-  // 4. ADVANCE TO NEXT QUESTION (or end). Guarded on 'result'. The guard
-  //    winner also clears every player's per-round state.
+  // 4. ADVANCE TO NEXT QUESTION (or end). Guarded on
+  //    (phase='result', current_question_index, phase_deadline).
   // =======================================================
   const advanceToNext = useCallback(async () => {
     const g = gameRef.current;
-    if (!g) return;
-    const nextIndex = g.current_question_index + 1;
+    if (!g || g.phase !== 'result') return;
+    const qIdx = g.current_question_index;
+    const expectedDeadline = g.phase_deadline;
+    const nextIndex = qIdx + 1;
 
     if (nextIndex >= g.questions.length) {
-      await updateGameIfPhase(gameId, 'result', {
-        phase: 'ended',
-        status: 'ended',
-        phase_deadline: null,
-      });
+      await updateGameIfPhase(
+        gameId,
+        'result',
+        {
+          phase: 'ended',
+          status: 'ended',
+          phase_deadline: null,
+        },
+        { expectedQuestionIndex: qIdx, expectedDeadline },
+      );
     } else {
-      const won = await updateGameIfPhase(gameId, 'result', {
-        current_question_index: nextIndex,
-        answer_correct: null,
-        last_points: 0,
-        ...roundStartPatch(g, nextIndex),
-      });
-      // Reset after advance (separate write). Stale picks that briefly linger
-      // are ignored by answerBelongsToRound until this lands.
-      if (won) await resetPlayersForRound(gameId);
+      const resetCutoffIso = new Date(serverNow() - 500).toISOString();
+      const won = await updateGameIfPhase(
+        gameId,
+        'result',
+        {
+          current_question_index: nextIndex,
+          answer_correct: null,
+          last_points: 0,
+          ...roundStartPatch(g, nextIndex),
+        },
+        { expectedQuestionIndex: qIdx, expectedDeadline },
+      );
+      if (won) {
+        try {
+          await resetPlayersForRound(gameId, resetCutoffIso);
+        } catch {
+          // Stale picks are still ignored by answerBelongsToRound until next reset.
+        }
+      }
     }
   }, [gameId]);
 
   // =======================================================
   // 5. THE TICKER — recompute the countdown + run any due transition.
-  //    Any client may drive transitions; guarded updates keep them safe.
+  //    Only seated, non-removed players may drive DB transitions.
   // =======================================================
   useEffect(() => {
     const interval = setInterval(async () => {
@@ -620,28 +734,43 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
       setTimeLeft(secondsUntil(g.phase_deadline));
       setTimeLeftMs(msUntil(g.phase_deadline));
 
-      // --- FRESH-ROUND GATE: a newly opened round only becomes eligible for
-      //     early-advance / first-answer logic once we've actually seen the
-      //     roster with no answers that belong to THIS deadline. Leftover
-      //     picks from the previous round (old answered_at) are ignored so
-      //     they can't instantly resolve the new question — the bug that
-      //     made Eliminate rounds flash by before the map painted. ---
+      // Kicked/banned players and unseated spectators must NEVER advance or score rounds.
+      const meNow = roster.find((p) => p.client_id === clientId);
+      if (removedRef.current || !meNow) return;
+
+      const qIdx = g.current_question_index;
       const mcRound = questionUsesMc(g);
       const answerablePhase = g.phase === 'question' || g.phase === 'answering';
       const phaseSecs = answerSeconds(g);
-      const liveAnswer = (p: Player) =>
-        answerBelongsToRound(p, mcRound, g.phase_deadline, phaseSecs);
-      if (answerablePhase && g.phase_deadline && !roster.some(liveAnswer)) {
-        roundReadyRef.current = g.phase_deadline;
-      }
-      const roundReady = answerablePhase && roundReadyRef.current === g.phase_deadline;
 
-      // --- FIRST-ANSWER RACE (legacy 'classic'/'think' only): as soon as ONE
-      //     player has answered, cut the remaining time down to
-      //     FIRST_ANSWER_GRACE_SECONDS so the rest have to hurry. The new
-      //     'regular'/'hardcore' modes keep the full timer. Compare-and-swap on
-      //     the deadline keeps it safe: only one client wins and it can only
-      //     fire once per round. ---
+      // Anchor this round's opening timestamp once when the answerable phase starts
+      // so legacy deadline shrinks never shift the valid answer window into Round N-1.
+      if (answerablePhase && g.phase_deadline) {
+        if (roundStartMsRef.current?.qIdx !== qIdx) {
+          const endMs = new Date(g.phase_deadline).getTime();
+          roundStartMsRef.current = {
+            qIdx,
+            startMs: endMs - phaseSecs * 1000,
+          };
+        }
+      }
+
+      const roundStartMs =
+        roundStartMsRef.current?.qIdx === qIdx ? roundStartMsRef.current.startMs : null;
+
+      const liveAnswer = (p: Player) =>
+        answerBelongsToRound(p, mcRound, g.phase_deadline, phaseSecs, roundStartMs);
+
+      // A round is ready for early-advance as soon as NO player holds a stale
+      // pre-reset pick from an earlier round (even if someone answered in <100ms
+      // or a legacy mode shrank the deadline).
+      const hasStalePick = roster.some((p) => hasAnswered(p, mcRound) && !liveAnswer(p));
+      if (answerablePhase && g.phase_deadline && !hasStalePick) {
+        roundReadyRef.current = qIdx;
+      }
+      const roundReady = answerablePhase && roundReadyRef.current === qIdx;
+
+      // --- FIRST-ANSWER RACE (legacy 'classic'/'think' only) ---
       if (shrinksOnFirstAnswer(g) &&
           roundReady &&
           g.phase_deadline &&
@@ -649,7 +778,7 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
           roster.some(liveAnswer) &&
           msUntil(g.phase_deadline) > (FIRST_ANSWER_GRACE_SECONDS + 0.4) * 1000) {
         shrunkDeadline.current = g.phase_deadline;
-        updateGameIfDeadline(gameId, g.phase, g.phase_deadline, {
+        void updateGameIfDeadline(gameId, g.phase, g.phase_deadline, {
           phase_deadline: deadlineIn(FIRST_ANSWER_GRACE_SECONDS),
         });
         return;
@@ -660,21 +789,39 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
         roundReady &&
         roster.length > 0 && roster.every(liveAnswer);
 
+      const earlyKey = `${qIdx}:${g.phase_deadline}`;
       if (g.phase === 'question' && everyoneAnswered &&
-          earlyDoneRef.current !== g.phase_deadline) {
-        earlyDoneRef.current = g.phase_deadline;
-        await resolveMcRound();
+          pendingMcWritesRef.current === 0 &&
+          earlyDoneRef.current !== earlyKey) {
+        earlyDoneRef.current = earlyKey;
+        try {
+          await resolveMcRound();
+        } catch (err) {
+          console.error('[useGameState] early MC resolve error:', err);
+          earlyDoneRef.current = null;
+        }
         return;
       }
 
       if (g.phase === 'answering' && everyoneAnswered &&
-          earlyDoneRef.current !== g.phase_deadline) {
-        earlyDoneRef.current = g.phase_deadline;
-        const won = await updateGameIfPhase(gameId, 'answering', {
-          phase: 'checking',
-          phase_deadline: deadlineIn(CHECK_TIMEOUT_SECONDS),
-        });
-        if (won) runVoiceCheck();
+          pendingVoiceWritesRef.current === 0 &&
+          earlyDoneRef.current !== earlyKey) {
+        earlyDoneRef.current = earlyKey;
+        try {
+          const won = await updateGameIfPhase(
+            gameId,
+            'answering',
+            {
+              phase: 'checking',
+              phase_deadline: deadlineIn(CHECK_TIMEOUT_SECONDS),
+            },
+            { expectedQuestionIndex: qIdx, expectedDeadline: g.phase_deadline },
+          );
+          if (won) void runVoiceCheck().catch((e) => console.error('[useGameState] voice check error:', e));
+        } catch (err) {
+          console.error('[useGameState] early voice advance error:', err);
+          earlyDoneRef.current = null;
+        }
         return;
       }
 
@@ -683,13 +830,15 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
       const expired = new Date(g.phase_deadline).getTime() <= serverNow();
       if (!expired) return;
 
-      if (actedDeadline.current === g.phase_deadline) return;
-      actedDeadline.current = g.phase_deadline;
+      const actKey = `${qIdx}:${g.phase}:${g.phase_deadline}`;
+      if (actedDeadline.current === actKey) return;
+      actedDeadline.current = actKey;
 
+      const phaseGuards = { expectedQuestionIndex: qIdx, expectedDeadline: g.phase_deadline };
       try {
         switch (g.phase) {
           case 'thinking':
-            await updateGameIfPhase(gameId, 'thinking', afterThinkPatch(g));
+            await updateGameIfPhase(gameId, 'thinking', afterThinkPatch(g), phaseGuards);
             break;
 
           case 'question':
@@ -697,22 +846,32 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
             break;
 
           case 'answering': {
-            const won = await updateGameIfPhase(gameId, 'answering', {
-              phase: 'checking',
-              phase_deadline: deadlineIn(CHECK_TIMEOUT_SECONDS),
-            });
-            if (won) runVoiceCheck();
+            const won = await updateGameIfPhase(
+              gameId,
+              'answering',
+              {
+                phase: 'checking',
+                phase_deadline: deadlineIn(CHECK_TIMEOUT_SECONDS),
+              },
+              phaseGuards,
+            );
+            if (won) void runVoiceCheck().catch((e) => console.error('[useGameState] voice check error:', e));
             break;
           }
 
           case 'checking':
             // Safety net: the judge client vanished mid-check.
-            await updateGameIfPhase(gameId, 'checking', {
-              phase: 'result',
-              answer_correct: false,
-              last_points: 0,
-              phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
-            });
+            await updateGameIfPhase(
+              gameId,
+              'checking',
+              {
+                phase: 'result',
+                answer_correct: false,
+                last_points: 0,
+                phase_deadline: deadlineIn(RESULT_TIME_SECONDS),
+              },
+              phaseGuards,
+            );
             break;
 
           case 'result':
@@ -726,24 +885,26 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
     }, TICK_INTERVAL_MS);
 
     return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gameId, runVoiceCheck, resolveMcRound, advanceToNext]);
+  }, [gameId, clientId, runVoiceCheck, resolveMcRound, advanceToNext]);
 
   // =======================================================
   // 6. ACTIONS
   // =======================================================
 
-  // Join / re-attach to a seat. Returns the player row (null if full/banned).
+  // Join / re-attach to a seat. Returns player row, null if full/banned, throws on network error.
   const join = useCallback(async (name: string, asHost: boolean) => {
     const result = await joinGame(gameId, clientId, name, asHost);
     if (!result.ok) {
       if (result.reason === 'banned') setRemoved(true);
+      if (result.reason === 'error') {
+        throw new Error('Could not connect to the game. Please try again.');
+      }
       const list = await fetchPlayers(gameId);
-      setPlayers(list);
+      if (list !== null) setPlayers(list);
       return null;
     }
     const list = await fetchPlayers(gameId);
-    setPlayers(list);
+    if (list !== null) setPlayers(list);
     return result.player;
   }, [gameId, clientId]);
 
@@ -763,44 +924,167 @@ export function useGameState(gameId: string, clientId: string): UseGameStateRetu
     });
   }, [gameId, clientId]);
 
-  // Pick a multiple-choice option (records MY pick only). Everyone has
-  // the same window; the round resolves on the timer or once all pick.
-  //   • 'regular' → you may CHANGE your pick freely until the timer ends.
-  //   • everything else → your pick LOCKS the instant you submit.
-  // The FIRST commit stamps answered_at (server time) so 'hardcore' can rank
-  // who answered first without rewarding a faster connection.
+  // Pick a multiple-choice option (records MY pick only).
+  //   • 'regular' → serialized updates so rapid changes never land out of order;
+  //     always ensures a current-round `answered_at` timestamp.
+  //   • 'hardcore'/legacy → immediate local lock + DB CAS (`mc_index IS NULL`)
+  //     so double-taps cannot bypass the one-shot lock.
   const submitMCAnswer = useCallback(async (optionIndex: number) => {
     const g = gameRef.current;
     const meNow = playersRef.current.find((p) => p.client_id === clientId);
     if (!g || !meNow || !questionUsesMc(g)) return;
     if (g.phase !== 'question') return;
-    const alreadyPicked = meNow.mc_index !== null;
-    const canChange = g.game_mode === 'regular';
-    if (alreadyPicked && !canChange) return; // locked pick (hardcore/legacy)
-    const patch: Partial<Player> = { mc_index: optionIndex };
-    if (!alreadyPicked) patch.answered_at = new Date(serverNow()).toISOString();
-    await updatePlayer(meNow.id, patch);
-  }, [clientId]);
 
-  // Live transcript update (voice). Writes to MY row only.
+    const roundKey = `${g.id}:${g.current_question_index}`;
+    const canChange = g.game_mode === 'regular';
+    const roundStartMs =
+      roundStartMsRef.current?.qIdx === g.current_question_index
+        ? roundStartMsRef.current.startMs
+        : g.phase_deadline
+          ? new Date(g.phase_deadline).getTime() - answerSeconds(g) * 1000
+          : null;
+    // 1s slack accommodates slight client clock skew while strictly excluding
+    // answers from the previous round (which ended at least RESULT_TIME_SECONDS ago).
+    const roundStartIso =
+      roundStartMs !== null ? new Date(roundStartMs - 1000).toISOString() : undefined;
+    const alreadyPickedThisRound = answerBelongsToRound(
+      meNow,
+      true,
+      g.phase_deadline,
+      answerSeconds(g),
+      roundStartMs,
+    );
+
+    if (!canChange) {
+      if (alreadyPickedThisRound || lockedMcRoundRef.current === roundKey) return;
+      lockedMcRoundRef.current = roundKey;
+      const stampedAt = new Date(serverNow()).toISOString();
+      pendingMcWritesRef.current += 1;
+      // Optimistically reflect lock locally immediately; ticker waits for
+      // pendingMcWritesRef === 0 before early-advancing.
+      const optimistic = playersRef.current.map((p) =>
+        p.id === meNow.id ? { ...p, mc_index: optionIndex, answered_at: stampedAt } : p,
+      );
+      playersRef.current = optimistic;
+      setPlayers(optimistic);
+
+      const runHardcore = async () => {
+        try {
+          const updated = await updatePlayer(
+            meNow.id,
+            { mc_index: optionIndex, answered_at: stampedAt },
+            { onlyIfMcNull: true, roundStartIso },
+          );
+          if (!updated) {
+            lockedMcRoundRef.current = null;
+            const latest = await fetchPlayers(gameId);
+            if (latest !== null) setPlayers(latest);
+          }
+        } catch (err) {
+          lockedMcRoundRef.current = null;
+          throw err;
+        } finally {
+          pendingMcWritesRef.current = Math.max(0, pendingMcWritesRef.current - 1);
+        }
+      };
+      const nextPromise = mcPickChainRef.current.then(runHardcore, runHardcore);
+      mcPickChainRef.current = nextPromise.catch(() => {});
+      await nextPromise;
+      return;
+    }
+
+    // Regular mode: serialize writes so rapid A→B→C taps land in strict order.
+    const stampedAt = alreadyPickedThisRound && meNow.answered_at
+      ? meNow.answered_at
+      : new Date(serverNow()).toISOString();
+    pendingMcWritesRef.current += 1;
+    const optimistic = playersRef.current.map((p) =>
+      p.id === meNow.id ? { ...p, mc_index: optionIndex, answered_at: stampedAt } : p,
+    );
+    playersRef.current = optimistic;
+    setPlayers(optimistic);
+
+    const runRegular = async () => {
+      try {
+        await updatePlayer(meNow.id, { mc_index: optionIndex, answered_at: stampedAt });
+      } finally {
+        pendingMcWritesRef.current = Math.max(0, pendingMcWritesRef.current - 1);
+      }
+    };
+    const nextPromise = mcPickChainRef.current.then(runRegular, runRegular);
+    mcPickChainRef.current = nextPromise.catch(() => {});
+    await nextPromise;
+  }, [clientId, gameId]);
+
+  // Live transcript update (voice). Writes to MY row only while answering.
   const updateTranscript = useCallback(async (text: string) => {
+    const g = gameRef.current;
     const meNow = playersRef.current.find((p) => p.client_id === clientId);
-    if (!meNow) return;
+    if (!g || g.phase !== 'answering' || !meNow) return;
     await updatePlayer(meNow.id, { transcript: text });
   }, [clientId]);
 
-  // Finish answering early (voice). Marks me done (+ optional final text).
-  // Stamps answered_at (server time) on the FIRST commit so 'hardcore' can
-  // rank who answered first fairly (voice is one-shot in that mode).
-  const finishAnswer = useCallback(async (finalText?: string) => {
+  // Finish answering early (voice), or flush final buffered answer during the
+  // immediate `answering → checking` timeout grace window (`allowChecking: true`).
+  const finishAnswer = useCallback(async (
+    finalText?: string,
+    opts?: { allowChecking?: boolean },
+  ) => {
+    const g = gameRef.current;
     const meNow = playersRef.current.find((p) => p.client_id === clientId);
-    if (!meNow) return;
-    if (meNow.done) return; // already locked in this round
-    const patch: Partial<Player> = { done: true };
+    if (!g || !meNow) return;
+    const phaseOk =
+      g.phase === 'answering' ||
+      (Boolean(opts?.allowChecking) && g.phase === 'checking');
+    if (!phaseOk) return;
+
+    const roundKey = `${g.id}:${g.current_question_index}`;
+    const roundStartMs =
+      roundStartMsRef.current?.qIdx === g.current_question_index
+        ? roundStartMsRef.current.startMs
+        : g.phase === 'answering' && g.phase_deadline
+          ? new Date(g.phase_deadline).getTime() - answerSeconds(g) * 1000
+          : null;
+    const roundStartIso =
+      roundStartMs !== null ? new Date(roundStartMs - 1000).toISOString() : undefined;
+    const alreadyDoneThisRound =
+      g.phase === 'answering'
+        ? answerBelongsToRound(meNow, false, g.phase_deadline, answerSeconds(g), roundStartMs)
+        : meNow.done;
+
+    if (alreadyDoneThisRound || lockedVoiceRoundRef.current === roundKey) return;
+    lockedVoiceRoundRef.current = roundKey;
+
+    const stampedAt =
+      alreadyDoneThisRound && meNow.answered_at
+        ? meNow.answered_at
+        : new Date(serverNow()).toISOString();
+    const patch: Partial<Player> = { done: true, answered_at: stampedAt };
     if (typeof finalText === 'string') patch.transcript = finalText;
-    if (!meNow.answered_at) patch.answered_at = new Date(serverNow()).toISOString();
-    await updatePlayer(meNow.id, patch);
-  }, [clientId]);
+
+    pendingVoiceWritesRef.current += 1;
+    const runVoice = async () => {
+      try {
+        const updated = await updatePlayer(meNow.id, patch, {
+          onlyIfNotDone: true,
+          roundStartIso,
+        });
+        if (!updated) {
+          lockedVoiceRoundRef.current = null;
+          const latest = await fetchPlayers(gameId);
+          if (latest !== null) setPlayers(latest);
+        }
+      } catch (err) {
+        lockedVoiceRoundRef.current = null;
+        throw err;
+      } finally {
+        pendingVoiceWritesRef.current = Math.max(0, pendingVoiceWritesRef.current - 1);
+      }
+    };
+    const nextPromise = voiceWriteChainRef.current.then(runVoice, runVoice);
+    voiceWriteChainRef.current = nextPromise.catch(() => {});
+    await nextPromise;
+  }, [clientId, gameId]);
 
   // Rematch — send everyone back to the lobby with fresh (or same) questions.
   const rematch = useCallback(async (newQuestions?: Question[]) => {

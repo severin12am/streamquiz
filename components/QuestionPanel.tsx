@@ -170,7 +170,7 @@ export default function QuestionPanel({
         >
           <p className="text-xs sm:text-sm lg:text-xl font-semibold leading-snug text-[var(--text-primary)]">
             {currentQuestion.question}
-            <span className="ml-1.5 font-bold tabular-nums whitespace-nowrap" style={{ color: 'var(--accent)' }}>
+            <span className="ms-1.5 font-bold tabular-nums whitespace-nowrap" style={{ color: 'var(--accent)' }}>
               {game.current_question_index + 1}/{questions.length}
             </span>
           </p>
@@ -215,17 +215,17 @@ export default function QuestionPanel({
       {/* ---- MOBILE top: flows to the RIGHT of the self-PiP, then wraps BELOW it.
            A float spacer reserves the PiP footprint; the topic+question block sits
            beside it and the player-status chips flow around it (right, then below). */}
-      <div className="w-full lg:hidden pointer-events-auto pr-2">
+      <div className="w-full lg:hidden pointer-events-none pe-2">
         <div className="float-start w-40 h-52 sm:w-48 sm:h-60 me-2 pointer-events-none" aria-hidden />
 
         {/* topic + timer + question — beside the PiP (own block, never overlaps it) */}
-        <div className="flow-root flex flex-col items-start gap-1.5">
+        <div className="flow-root flex flex-col items-start gap-1.5 pointer-events-auto">
           <TopicPill topic={game.topic} background={panelQ} textClassName="max-w-[7rem] sm:max-w-[12rem]" />
           {qBlock}
         </div>
 
         {/* player status — inline chips wrap beside the PiP, then continue below it */}
-        <div className="pt-1.5">
+        <div className="pt-1.5 pointer-events-auto">
           <PlayerStatusBar
             players={players}
             meId={me.id}
@@ -297,10 +297,35 @@ export default function QuestionPanel({
             {/* Hold to record a spoken answer (mic muted to peers while held). */}
             <button
               type="button"
-              onPointerDown={(e) => { e.preventDefault(); onAnswerHoldStart(); }}
-              onPointerUp={onAnswerHoldEnd}
-              onPointerLeave={onAnswerHoldEnd}
-              onPointerCancel={onAnswerHoldEnd}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore capture errors on synthetic pointer events.
+                }
+                onAnswerHoldStart();
+              }}
+              onPointerUp={(e) => {
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Already released.
+                }
+                onAnswerHoldEnd();
+              }}
+              onPointerCancel={(e) => {
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Already released.
+                }
+                onAnswerHoldEnd();
+              }}
               className={`keycap keycap-glass w-full px-6 py-3 rounded-xl font-semibold text-white select-none touch-none ${
                 answerHeld ? 'keycap-success' : 'keycap-primary'
               }`}
@@ -312,7 +337,7 @@ export default function QuestionPanel({
 
         {/* ---- Voice RESULT reveal (every player) ---- */}
         {phase === 'result' && !roundUsesMc && (
-          <div className="w-full max-w-lg flex flex-col gap-1.5 max-h-[42vh] overflow-y-auto pr-0.5">
+          <div className="w-full max-w-lg flex flex-col gap-1.5 max-h-[42vh] overflow-y-auto pe-0.5">
             {[...players]
               .sort((a, b) => a.slot - b.slot)
               .map((p) => (
@@ -372,7 +397,7 @@ function TranscriptResult({
         background: 'rgba(255,255,255,0.62)',
         backdropFilter: 'blur(8px)',
         border: '1px solid var(--border)',
-        borderLeft: `4px solid ${colour}`,
+        borderInlineStart: `4px solid ${colour}`,
       }}
     >
       {/* Colour avatar (player identity) */}

@@ -37,6 +37,7 @@ import { usePageHit } from '@/components/PageHit';
 import { roundTelemetryBytes } from '@/lib/telemetry-shared';
 import { parseGeographyTopic } from '@/lib/geography/types';
 import { isPdfTopic } from '@/lib/pdf-source';
+import { updatePlayer } from '@/lib/supabase';
 
 interface GameScreenProps {
   gameId: string;
@@ -45,7 +46,7 @@ interface GameScreenProps {
 
 export default function GameScreen({ gameId, role }: GameScreenProps) {
   const { t, locale, speechLang } = useLocale();
-  const { user, session } = useAuth();
+  const { user, session, loading: authLoading } = useAuth();
   usePageHit('game');
 
   // Stable per-browser id (set after mount to avoid an SSR mismatch).
@@ -89,13 +90,26 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
   }, [game?.id, game?.topic, game?.questions, speechLang]);
 
   // ----------------------------------------------------------
+  // End-of-game DISCUSSION window state (declared before WebRTC so the mesh
+  // completely shuts down — channel, timers, focus recovery, tracks — when
+  // solo, removed, or after the post-game privacy cut).
+  // ----------------------------------------------------------
+  const DISCUSSION_SECONDS = 60;
+  const [discussLeft, setDiscussLeft] = useState(DISCUSSION_SECONDS);
+  const [feedsCut, setFeedsCut] = useState(false);
+
+  const seated = !!me && !removed;
+  const hasMultiplayerCall = players.length >= 2;
+  const needsMediaMesh = seated && hasMultiplayerCall && !feedsCut;
+
+  // ----------------------------------------------------------
   // 2. WebRTC camera mesh (one connection per other player)
   // ----------------------------------------------------------
   const camerasEnabled = game?.cameras_enabled ?? false;
   const {
     localStream, remoteStreams, connected, cameraError, startCamera, stopCamera,
     setMicEnabled, collectMeshTelemetry,
-  } = useMeshWebRTC(gameId, me?.id ?? '', camerasEnabled);
+  } = useMeshWebRTC(gameId, me?.id ?? '', camerasEnabled, needsMediaMesh);
 
   // Host-only product telemetry once the match ends (before discussion cut).
   // No names, IPs, topics, or account ids — see docs/ANALYTICS.md.
@@ -150,26 +164,18 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     collectMeshTelemetry,
   ]);
 
-  // ----------------------------------------------------------
-  // End-of-game DISCUSSION window state (declared early so the media
-  // effect can respect feedsCut and not reopen after the privacy cut).
-  // ----------------------------------------------------------
-  const DISCUSSION_SECONDS = 60;
-  const [discussLeft, setDiscussLeft] = useState(DISCUSSION_SECONDS);
-  const [feedsCut, setFeedsCut] = useState(false);
-
   // Media mesh only matters with 2+ players. Solo / practice skips
   // getUserMedia (no mic/camera prompt, no TURN) — voice answers still work
   // via SpeechRecognition's own capture. When a second seat appears (lobby
-  // or late join), acquire media; if the room drops back to one, release it.
-  // Keyed on player count (stable), NOT the `me` object — otherwise every
-  // realtime/poll refresh re-fires this effect.
-  const seated = !!me;
-  const needsMediaMesh = seated && players.length >= 2 && !feedsCut;
+  // or late join), acquire media; if the room drops back to one, kicked, or
+  // feeds are cut, release it immediately.
   useEffect(() => {
-    if (needsMediaMesh) startCamera();
-    else if (players.length < 2) stopCamera();
-  }, [needsMediaMesh, players.length, startCamera, stopCamera]);
+    if (needsMediaMesh) {
+      void startCamera();
+    } else {
+      stopCamera();
+    }
+  }, [needsMediaMesh, startCamera, stopCamera]);
 
   // ----------------------------------------------------------
   // Mic policy + answering model:
@@ -200,16 +206,14 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
   }, [game, voiceMode, answerHeld, setMicEnabled, localStream]);
 
   // ----------------------------------------------------------
-  // End-of-game DISCUSSION window. When the match ends we keep the cameras
-  // live for DISCUSSION_SECONDS so players can react, then cut every feed
-  // (mic + video) automatically. A rematch re-acquires the camera via the
-  // startCamera effect below. The countdown is shown in the winner sheet.
+  // End-of-game DISCUSSION window (multiplayer only). When the match ends we
+  // keep the cameras live for DISCUSSION_SECONDS so players can react, then
+  // cut every feed (mic + video + signaling) automatically. Leaving 'ended'
+  // (rematch) resets feedsCut & discussLeft in cleanup so the mesh reopens.
   // ----------------------------------------------------------
-
-  // Countdown + auto-cut when the discussion window elapses.
+  const inEndedCall = game?.phase === 'ended' && hasMultiplayerCall;
   useEffect(() => {
-    if (!game || game.phase !== 'ended' || feedsCut) return;
-    setDiscussLeft(DISCUSSION_SECONDS);
+    if (!inEndedCall) return;
     const startedAt = Date.now();
     const id = setInterval(() => {
       const left = Math.max(0, DISCUSSION_SECONDS - Math.floor((Date.now() - startedAt) / 1000));
@@ -220,17 +224,12 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
         setFeedsCut(true);
       }
     }, 250);
-    return () => clearInterval(id);
-  }, [game?.phase, feedsCut, stopCamera]);
-
-  // Re-acquire the camera if a rematch starts after we cut the feeds
-  // (multiplayer only — solo never needs the mesh).
-  useEffect(() => {
-    if (game && game.phase !== 'ended' && feedsCut) {
+    return () => {
+      clearInterval(id);
       setFeedsCut(false);
-      if (players.length >= 2) startCamera({ force: true });
-    }
-  }, [game?.phase, feedsCut, startCamera, players.length]);
+      setDiscussLeft(DISCUSSION_SECONDS);
+    };
+  }, [inEndedCall, stopCamera]);
 
   // ----------------------------------------------------------
   // 3. Speech recognition (voice answering)
@@ -281,11 +280,38 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
   const { isListening, isSupported, startListening, stopListening } =
     useSpeechRecognition(onTranscriptUpdate, quizSpeechLang);
 
+  const holdFlushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const roundGuardRef = React.useRef<{ phase?: string; qIdx?: number }>({});
   useEffect(() => {
+    roundGuardRef.current = {
+      phase: game?.phase,
+      qIdx: game?.current_question_index,
+    };
+  }, [game?.phase, game?.current_question_index]);
+
+  const clearHoldFlushTimer = useCallback(() => {
+    if (holdFlushTimerRef.current) {
+      clearTimeout(holdFlushTimerRef.current);
+      holdFlushTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    clearHoldFlushTimer();
+    const s = writeState.current;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
     setAnswerDraft('');
     setTypedMode(false);
     answerDraftRef.current = '';
-  }, [game?.current_question_index]);
+  }, [game?.current_question_index, clearHoldFlushTimer]);
+
+  useEffect(() => {
+    const ws = writeState.current;
+    return () => {
+      clearHoldFlushTimer();
+      if (ws.timer) { clearTimeout(ws.timer); ws.timer = null; }
+    };
+  }, [clearHoldFlushTimer]);
 
   // Auto-submit: when the answering phase ends, save whatever was said/typed
   // and mark it in — so you never lose an answer by not pressing "Done".
@@ -294,14 +320,15 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     const prev = prevPhaseRef.current;
     const cur = game?.phase;
     prevPhaseRef.current = cur;
-    if (prev === 'answering' && cur && cur !== 'answering' && voiceMode) {
+    if (prev === 'answering' && cur === 'checking' && voiceMode) {
+      clearHoldFlushTimer();
       const s = writeState.current;
       if (s.timer) { clearTimeout(s.timer); s.timer = null; }
       if (!iAmDone && answerDraftRef.current.trim()) {
-        finishAnswer(answerDraftRef.current);
+        void finishAnswer(answerDraftRef.current, { allowChecking: true });
       }
     }
-  }, [game?.phase, voiceMode, iAmDone, finishAnswer]);
+  }, [game?.phase, voiceMode, iAmDone, finishAnswer, clearHoldFlushTimer]);
 
   // Listen ONLY while the answer button is held (voice mode, answering phase,
   // not typing). Starting on the hold is a user gesture, which is required for
@@ -326,22 +353,24 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
 
   // Typed answers submit on Enter (voice answers lock in on button release).
   const handleFinishAnswer = useCallback(() => {
+    clearHoldFlushTimer();
     if (isListening) stopListening();
     const s = writeState.current;
     if (s.timer) { clearTimeout(s.timer); s.timer = null; }
     finishAnswer(answerDraftRef.current || answerDraft);
-  }, [isListening, stopListening, finishAnswer, answerDraft]);
+  }, [clearHoldFlushTimer, isListening, stopListening, finishAnswer, answerDraft]);
 
   // Hold-to-answer: press starts recording (mic muted to peers); releasing
   // stops recording and locks the spoken answer in. Empty release = no-op so
   // a mis-tap doesn't burn your answer.
   const startAnswerHold = useCallback(() => {
     if (!voiceMode || !isAnswering || iAmDone) return;
+    clearHoldFlushTimer();
     setTypedMode(false);
     setAnswerDraft('');
     answerDraftRef.current = '';
     setAnswerHeld(true);
-  }, [voiceMode, isAnswering, iAmDone]);
+  }, [voiceMode, isAnswering, iAmDone, clearHoldFlushTimer]);
 
   const endAnswerHold = useCallback(() => {
     if (!answerHeld) return;
@@ -349,12 +378,22 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     if (isListening) stopListening();
     const s = writeState.current;
     if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-    // Give the final speech result a tick to flush, then lock in if non-empty.
-    setTimeout(() => {
+    // Give the final speech result a tick to flush, then lock in if still on
+    // the same answering round and non-empty.
+    clearHoldFlushTimer();
+    const lockedQIdx = roundGuardRef.current.qIdx;
+    holdFlushTimerRef.current = setTimeout(() => {
+      holdFlushTimerRef.current = null;
+      if (
+        roundGuardRef.current.phase !== 'answering' ||
+        roundGuardRef.current.qIdx !== lockedQIdx
+      ) {
+        return;
+      }
       const said = answerDraftRef.current.trim();
       if (said) finishAnswer(answerDraftRef.current);
     }, 150);
-  }, [answerHeld, isListening, stopListening, finishAnswer]);
+  }, [answerHeld, isListening, stopListening, finishAnswer, clearHoldFlushTimer]);
 
   // Safety: if the round ends while the button is still held, release it so
   // the mic re-opens for the next phase (and recognition stops via its effect).
@@ -362,18 +401,34 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     if (!isAnswering && answerHeld) setAnswerHeld(false);
   }, [isAnswering, answerHeld]);
 
-  // Hold SPACE as a desktop shortcut for the answer button.
+  // Hold SPACE as a desktop shortcut for the answer button (only while active
+  // in an open voice answering phase, and never when focused on interactive UI).
   useEffect(() => {
-    if (!voiceMode) return;
-    const isTyping = () => {
-      const el = document.activeElement;
-      return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
+    if (!voiceMode || !isAnswering || iAmDone) return;
+    const isInteractiveTarget = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'BUTTON' ||
+        tag === 'A' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      );
     };
     const down = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !e.repeat && !isTyping()) { e.preventDefault(); startAnswerHold(); }
+      if (e.code === 'Space' && !e.repeat && !isInteractiveTarget()) {
+        e.preventDefault();
+        startAnswerHold();
+      }
     };
     const up = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !isTyping()) { e.preventDefault(); endAnswerHold(); }
+      if (e.code === 'Space' && !isInteractiveTarget()) {
+        e.preventDefault();
+        endAnswerHold();
+      }
     };
     window.addEventListener('keydown', down);
     window.addEventListener('keyup', up);
@@ -381,7 +436,7 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
       window.removeEventListener('keydown', down);
       window.removeEventListener('keyup', up);
     };
-  }, [voiceMode, startAnswerHold, endAnswerHold]);
+  }, [voiceMode, isAnswering, iAmDone, startAnswerHold, endAnswerHold]);
 
   // ----------------------------------------------------------
   // Rematch — regenerate fresh questions (same settings), reset to lobby.
@@ -390,6 +445,7 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     if (!game || rematchLoading) return;
     setRematchLoading(true);
     setRematchQuotaExceeded(false);
+    let freshQuestions: Question[] | undefined;
     try {
       const currentTexts = (game.questions ?? []).map((q) => q.question);
       const geography = parseGeographyTopic(game.topic);
@@ -422,21 +478,21 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
         const { questions } = (await res.json()) as { questions: Question[] };
         if (Array.isArray(questions) && questions.length > 0) {
           // Geography rematch reshuffles the bank; skip session dedupe so
-          // eliminate / region packs stay complete.
+          // eliminate / region packs stay complete. For AI topics, keep the
+          // full question count (never shrink a rematch to 1 question).
           const unseen = geography
             ? questions
             : filterUnseenQuestions(game.topic, questions);
-          const finalQuestions = unseen.length > 0 ? unseen : questions;
+          const unseenSet = new Set(unseen.map((q) => q.question));
+          const finalQuestions =
+            unseen.length >= questions.length
+              ? unseen
+              : [
+                  ...unseen,
+                  ...questions.filter((q) => !unseenSet.has(q.question)),
+                ].slice(0, questions.length);
           rememberQuestions(game.topic, finalQuestions);
-          await rematch(finalQuestions);
-          sendTelemetry({
-            event: 'game_rematch',
-            game_ref: game.id,
-            platform: 'web',
-            status: 'fresh',
-            player_count: Math.min(6, Math.max(1, players.length)),
-          });
-          return;
+          freshQuestions = finalQuestions;
         }
       } else if (res.status === 402) {
         // Quota exhausted — gracefully replay the SAME questions (no new
@@ -444,21 +500,42 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
         // know why the quiz didn't refresh.
         setRematchQuotaExceeded(true);
       }
-      await rematch();
+    } catch (err) {
+      console.error('[GameScreen] rematch generation failed:', err);
+    }
+
+    const applyRematch = async () => {
+      try {
+        await rematch(freshQuestions);
+      } catch {
+        // Retry once with the already-generated questions (never re-call /api/generate-questions).
+        await new Promise((r) => setTimeout(r, 600));
+        await rematch(freshQuestions);
+      }
+    };
+
+    try {
+      await applyRematch();
       sendTelemetry({
         event: 'game_rematch',
         game_ref: game.id,
         platform: 'web',
-        status: 'replay',
+        status: freshQuestions ? 'fresh' : 'replay',
         player_count: Math.min(6, Math.max(1, players.length)),
       });
     } catch (err) {
-      console.error('[GameScreen] rematch generation failed:', err);
-      await rematch();
+      console.error('[GameScreen] rematch reset failed:', err);
+      // Do NOT clear rematchTriggeredRef while hostVoted stays true (that
+      // would spin /api/generate-questions in a loop). Instead unvote so the
+      // host can manually retry when ready.
+      const hostRow = players.find((p) => p.role === 'host');
+      if (hostRow) {
+        void updatePlayer(hostRow.id, { rematch: false }).catch(() => {});
+      }
     } finally {
       setRematchLoading(false);
     }
-  }, [game, rematchLoading, locale, rematch, session, players.length]);
+  }, [game, rematchLoading, locale, rematch, session, players]);
 
   // Host drives the rematch once they vote and either another player voted
   // or the room is solo (no one else to wait for).
@@ -466,18 +543,24 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
     if (!game || !me) return;
     if (game.phase !== 'ended') {
       rematchTriggeredRef.current = false;
-      if (rematchQuotaExceeded) {
+      // Keep the quota banner visible in the Lobby after rematch; clear it once
+      // the next match actually starts playing.
+      if (rematchQuotaExceeded && game.status === 'playing') {
         const id = setTimeout(() => setRematchQuotaExceeded(false), 0);
         return () => clearTimeout(id);
       }
       return;
     }
     const hostVoted  = players.find((p) => p.role === 'host')?.rematch ?? false;
+    if (!hostVoted) {
+      rematchTriggeredRef.current = false;
+      return;
+    }
     const otherVoted = players.some((p) => p.role !== 'host' && p.rematch);
     const solo = players.length <= 1;
     if (me.role === 'host' && hostVoted && (otherVoted || solo) && !rematchTriggeredRef.current) {
       rematchTriggeredRef.current = true;
-      handleRematch();
+      void handleRematch();
     }
   }, [me, game, players, handleRematch, rematchQuotaExceeded]);
 
@@ -510,18 +593,27 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
   }, [clientId, gameId, session?.access_token, t, game?.status]);
 
   // Claim a lobby seat on arrival so nobody has to tap Join first.
+  // Wait for authLoading so signed-in hosts get their real display name instead
+  // of prematurely persisting the generic "Host" fallback.
   useEffect(() => {
-    if (!clientId || loading || !game || game.status !== 'waiting' || me || removed) return;
+    if (!clientId || loading || authLoading || !game || game.status !== 'waiting' || me || removed) return;
     if (autoJoinAttemptedRef.current) return;
 
     autoJoinAttemptedRef.current = true;
-    const name = resolveDefaultPlayerName(user, asHost ? 'Host' : 'Player');
-    saveName(name);
+    const fallback = asHost ? 'Host' : 'Player';
+    const name = resolveDefaultPlayerName(user, fallback);
+    if (name !== fallback) saveName(name);
     void (async () => {
-      const p = await join(name, asHost);
-      if (!p) setJoinFull(true);
+      try {
+        const p = await join(name, asHost);
+        if (!p) setJoinFull(true);
+      } catch (err) {
+        // Transient network error: allow retry on next state tick instead of reporting "Game is full".
+        console.error('[GameScreen] auto-join failed:', err);
+        autoJoinAttemptedRef.current = false;
+      }
     })();
-  }, [clientId, loading, game, me, asHost, user, join, removed]);
+  }, [clientId, loading, authLoading, game, me, asHost, user, join, removed]);
 
   // ----------------------------------------------------------
   // Loading / error states
@@ -585,7 +677,7 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
   if (game.status === 'waiting') {
     return (
       <>
-        <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] end-[max(0.75rem,env(safe-area-inset-right))]" />
+        <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] ltr:right-[max(0.75rem,env(safe-area-inset-right))] rtl:left-[max(0.75rem,env(safe-area-inset-left))]" />
         <Lobby
           players={players}
           me={me}
@@ -593,6 +685,7 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
           shareLink={shareLink}
           full={joinFull}
           isPublic={!!game.is_public}
+          rematchQuotaExceeded={rematchQuotaExceeded}
           onStart={() => {
             void startGame();
             const g = game;
@@ -633,7 +726,7 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
 
   return (
     <div className="relative h-dvh w-full min-h-0 overflow-hidden bg-black">
-      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] end-[max(0.75rem,env(safe-area-inset-right))]" />
+      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] ltr:right-[max(0.75rem,env(safe-area-inset-right))] rtl:left-[max(0.75rem,env(safe-area-inset-left))]" />
 
       {/* ---- BACKGROUND: full-screen camera mesh (all players) ---- */}
       <div className="absolute inset-0 p-1 sm:p-1.5">
@@ -685,7 +778,11 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
               onAnswerHoldStart={startAnswerHold}
               onAnswerHoldEnd={endAnswerHold}
               canKick={me.role === 'host'}
-              onKick={(p) => { void handleKick(p); }}
+              onKick={(p) => {
+                void handleKick(p).catch((err) => {
+                  console.error('[GameScreen] kick failed:', err);
+                });
+              }}
             />
           </div>
         </div>
@@ -701,8 +798,8 @@ export default function GameScreen({ gameId, role }: GameScreenProps) {
           rematchLoading={rematchLoading}
           rematchQuotaExceeded={rematchQuotaExceeded}
           onExit={() => (window.location.href = '/')}
-          discussLeft={discussLeft}
-          feedsCut={feedsCut}
+          discussLeft={hasMultiplayerCall ? discussLeft : undefined}
+          feedsCut={hasMultiplayerCall && feedsCut}
         />
       )}
     </div>

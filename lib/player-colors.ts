@@ -23,8 +23,10 @@ export function playerColor(slot: number): string {
   return PLAYER_COLORS[((slot % n) + n) % n];
 }
 
-/** First letter of a name, uppercased — for compact colour avatars. */
+/** First character of a name, uppercased — Unicode/emoji safe for compact avatars. */
 export function playerInitial(name: string): string {
   const trimmed = (name ?? '').trim();
-  return trimmed ? trimmed[0].toUpperCase() : '?';
+  if (!trimmed) return '?';
+  const [first] = [...trimmed];
+  return first ? first.toUpperCase() : '?';
 }

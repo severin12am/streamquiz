@@ -33,6 +33,7 @@ import {
   clearMediaPermissionDenied,
   hasDeniedMediaPermission,
   markMediaPermissionDenied,
+  type MediaPermissionMode,
 } from '@/lib/media-permission';
 
 // Flip to true to print verbose WebRTC/signaling logs while debugging.
@@ -186,14 +187,58 @@ function videoTierForPeerCount(peerCount: number): VideoTier {
   return                       { width: 640,  height: 480, frameRate: 20, maxBitrateKbps: 600 };
 }
 
-async function applyBitrateLimit(pc: RTCPeerConnection, maxKbps: number) {
+// Serialize getParameters/setParameters per RTCRtpSender so rapid peer joins or
+// leaves cannot race into InvalidModificationError.
+const senderParamQueues = new WeakMap<RTCRtpSender, Promise<void>>();
+
+function applyBitrateLimit(pc: RTCPeerConnection, maxKbps: number): void {
   for (const sender of pc.getSenders()) {
     if (sender.track?.kind !== 'video') continue;
-    const params = sender.getParameters();
-    if (!params.encodings?.length) continue;
-    params.encodings[0].maxBitrate = maxKbps * 1000;
-    try { await sender.setParameters(params); } catch { /* not all browsers support this */ }
+    const prev = senderParamQueues.get(sender) ?? Promise.resolve();
+    const next = prev
+      .then(async () => {
+        if (pc.connectionState === 'closed' || sender.track?.kind !== 'video') return;
+        const params = sender.getParameters();
+        if (!params.encodings?.length) return;
+        params.encodings[0].maxBitrate = maxKbps * 1000;
+        try {
+          await sender.setParameters(params);
+        } catch {
+          /* not all browsers support this */
+        }
+      })
+      .catch(() => {});
+    senderParamQueues.set(sender, next);
   }
+}
+
+// Prefer VP9 for better compression at lower bitrates — must be called AFTER
+// tracks are added so the video transceiver actually exists.
+function preferVideoCodecs(pc: RTCPeerConnection): void {
+  try {
+    const transceivers = pc.getTransceivers();
+    for (const t of transceivers) {
+      if (t.sender.track?.kind !== 'video') continue;
+      if (typeof RTCRtpTransceiver !== 'undefined' && 'setCodecPreferences' in t) {
+        const codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? [];
+        const vp9  = codecs.filter((c) => c.mimeType === 'video/VP9');
+        const h264 = codecs.filter((c) => c.mimeType === 'video/H264');
+        const rest = codecs.filter((c) => c.mimeType !== 'video/VP9' && c.mimeType !== 'video/H264');
+        if (vp9.length > 0) {
+          t.setCodecPreferences([...vp9, ...h264, ...rest]);
+        }
+      }
+    }
+  } catch {
+    // setCodecPreferences not supported in all browsers — non-fatal
+  }
+}
+
+function makeSessionNonce(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
@@ -269,54 +314,83 @@ interface PeerConn {
   pc: RTCPeerConnection;
   makingOffer: boolean;
   ignoreOffer: boolean;
+  isSettingRemoteAnswerPending: boolean;
   polite: boolean;
-  /** ICE candidates that arrived before remoteDescription was set. They are
-   *  buffered here and flushed once the description is applied — dropping
-   *  them (the old behavior) breaks connectivity in one direction. */
+  /** Presence nonce reported by the remote peer; if it changes, the remote
+   *  tab reloaded quickly and we must tear down and rebuild the stale PC. */
+  remoteNonce?: string;
+  /** Fallback synthesized MediaStream when native/iOS peers emit tracks with
+   *  an empty event.streams array. */
+  remoteStream: MediaStream | null;
+  /** ICE candidates that arrived before remoteDescription was set (or while
+   *  negotiation was in flight). Buffered here and flushed once applied. */
   pendingCandidates: RTCIceCandidateInit[];
-  /** Have our local camera/mic tracks been added to this connection yet?
-   *  Presence/discovery is DECOUPLED from capture: we may open a connection
-   *  before our own camera is ready, then add tracks later (which triggers a
-   *  renegotiation). This flag prevents adding the same tracks twice. */
+  /** Have our local camera/mic tracks been added to this connection yet? */
   localTracksAdded: boolean;
+  /** Per-peer promise chain serializing incoming SDP/ICE signals. */
+  signalQueue: Promise<void>;
+  /** Pending ICE-restart or polite-peer failure recovery timer. */
+  recoveryTimer: ReturnType<typeof setTimeout> | null;
+  restartAttempts: number;
 }
+
+const MAX_PENDING_CANDIDATES = 100;
 
 export function useMeshWebRTC(
   gameId: string,
   myId: string,
   // Host setting: request video? When false we capture mic-only (voice
   // answers + peer audio still work), so the mesh stays light.
-  camerasEnabled = false
+  camerasEnabled = false,
+  // Master switch: when false (solo game, removed/kicked, or post-game
+  // privacy cut), do NOT join Presence, tear down all peers & tracks, and
+  // unbind focus/visibility/online recovery listeners so feeds stay cut.
+  enabled = true
 ): UseMeshWebRTCReturn {
   const [localStream,   setLocalStream]   = useState<MediaStream | null>(null);
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [connected,     setConnected]     = useState<Record<string, boolean>>({});
-  const [cameraError,   setCameraError]   = useState<string | null>(() =>
-    hasDeniedMediaPermission() ? 'permission' : null
-  );
+  const [cameraError,   setCameraError]   = useState<string | null>(null);
   // Mic starts MUTED: others only hear you during the answer phase or while
   // you hold the push-to-talk button (see setMicEnabled below).
   const [micEnabled,    setMicEnabledState] = useState(false);
 
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const peersRef       = useRef<Map<string, PeerConn>>(new Map());
-  const channelRef     = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const localStreamRef    = useRef<MediaStream | null>(null);
+  const peersRef          = useRef<Map<string, PeerConn>>(new Map());
+  const channelRef        = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const mountedRef        = useRef(true);
+  const enabledRef        = useRef(enabled);
+  const camerasEnabledRef = useRef(camerasEnabled);
+  const micEnabledRef     = useRef(false);
+  // Incremented on stopCamera(), disabled cleanup, and unmount so any
+  // in-flight getUserMedia() that resolves late immediately stops its tracks.
+  const mediaEpochRef     = useRef(0);
+
+  useEffect(() => { enabledRef.current = enabled; }, [enabled]);
+  useEffect(() => { camerasEnabledRef.current = camerasEnabled; }, [camerasEnabled]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mediaEpochRef.current += 1;
+    };
+  }, []);
 
   // Camera-acquisition guards. `startCamera` is called from many places (the
-  // seat effect on every `me` change, the visibility/online recovery handler,
-  // etc.). Without these, a failing getUserMedia (e.g. NotReadableError: the
-  // device is held by another tab/app) gets retried on every render — flooding
-  // the console and spinning the CPU. We therefore:
+  // seat effect, the visibility/online recovery handler, etc.). Without these:
   //   • skip while an attempt is already in flight,
   //   • back off for a cooldown after a failure (unless an explicit recovery
   //     forces an immediate retry), and
-  //   • never auto-retry after the player declined camera/mic (Chrome’s “X”
-  //     and Block both throw NotAllowedError; focus/visibility + the 5s
-  //     cooldown used to re-prompt forever). Only an explicit tile tap
-  //     (`retryDenied`) may ask again.
+  //   • never auto-retry after the player declined camera/mic (scoped per
+  //     mode so denying camera does not block a later audio-only room).
   const cameraStartingRef = useRef(false);
+  const pendingStartRef   = useRef(false);
+  const startCameraRef    = useRef<(opts?: { force?: boolean; retryDenied?: boolean }) => Promise<void>>(async () => {});
   const cameraFailedAtRef = useRef(0);
-  const permissionDeniedRef = useRef(hasDeniedMediaPermission());
+  const permissionDeniedByModeRef = useRef<Record<MediaPermissionMode, boolean>>({
+    camera: hasDeniedMediaPermission('camera'),
+    audio: hasDeniedMediaPermission('audio'),
+  });
   const CAMERA_RETRY_COOLDOWN_MS = 5000;
 
   // Map getUserMedia failures to short UI codes (CameraPanel translates them).
@@ -343,34 +417,41 @@ export function useMeshWebRTC(
   // startCamera — request the webcam + mic once
   // -------------------------------------------------------
   const startCamera = useCallback(async (opts?: { force?: boolean; retryDenied?: boolean }) => {
+    if (!mountedRef.current || !enabledRef.current) return;
     if (localStreamRef.current) {
-      // Idempotent: already capturing. (Intentionally not logged — this is
-      // called on nearly every render and would drown the useful logs.)
+      // Idempotent: already capturing.
       return;
     }
-    if (cameraStartingRef.current) return; // an attempt is already running
-    // Player already said no. Rematch / tab-focus `force` must not re-prompt.
-    // Only the camera-tile tap passes retryDenied. Re-read sessionStorage so
-    // a remount after Block / dismiss does not ask again in this tab.
-    if (!opts?.retryDenied && (permissionDeniedRef.current || hasDeniedMediaPermission())) {
-      permissionDeniedRef.current = true;
-      markMediaPermissionDenied();
+    if (cameraStartingRef.current) {
+      // Remember that a fresh start was requested (e.g. enabled cycled
+      // true -> false -> true while getUserMedia was awaiting permission).
+      pendingStartRef.current = true;
+      return;
+    }
+    pendingStartRef.current = false;
+    const wantsVideo = camerasEnabledRef.current;
+    const mode: MediaPermissionMode = wantsVideo ? 'camera' : 'audio';
+
+    // Player already said no for this mode. Rematch / tab-focus `force` must
+    // not re-prompt; only the camera-tile tap passes retryDenied.
+    if (!opts?.retryDenied && (permissionDeniedByModeRef.current[mode] || hasDeniedMediaPermission(mode))) {
+      permissionDeniedByModeRef.current[mode] = true;
+      markMediaPermissionDenied(mode);
       setCameraError((prev) => prev ?? 'permission');
       return;
     }
     if (opts?.retryDenied) {
-      permissionDeniedRef.current = false;
-      clearMediaPermissionDenied();
+      permissionDeniedByModeRef.current[mode] = false;
+      clearMediaPermissionDenied(mode);
     }
-    // After a failure, don't hammer getUserMedia on every re-render. Genuine
-    // recovery events (tab refocus / network back) pass force:true to retry
-    // now — unless the failure was a permission deny (handled above).
+    // After a failure, don't hammer getUserMedia on every re-render.
     if (!opts?.force && !opts?.retryDenied && cameraFailedAtRef.current &&
         Date.now() - cameraFailedAtRef.current < CAMERA_RETRY_COOLDOWN_MS) {
       return;
     }
     cameraStartingRef.current = true;
-    logWebRTC('startCamera called', { camerasEnabled, videoRequested: camerasEnabled });
+    const epoch = mediaEpochRef.current;
+    logWebRTC('startCamera called', { camerasEnabled: wantsVideo, videoRequested: wantsVideo });
     try {
       // Safari / Chrome refuse getUserMedia on non-HTTPS (except localhost).
       if (typeof window !== 'undefined' && !window.isSecureContext) {
@@ -382,9 +463,9 @@ export function useMeshWebRTC(
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new DOMException('getUserMedia unavailable', 'NotFoundError');
       }
-      const tier = videoTierForPeerCount(0);
+      const tier = videoTierForPeerCount(peersRef.current.size);
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: camerasEnabled
+        video: wantsVideo
           ? {
               width:      { ideal: tier.width },
               height:     { ideal: tier.height },
@@ -394,18 +475,30 @@ export function useMeshWebRTC(
           : false,
         audio: true,
       });
-      // Start muted — we only broadcast the mic when answering or when the
-      // player holds push-to-talk. (Speech recognition uses its own capture,
-      // so voice answers still transcribe even while the peer mic is muted.)
-      stream.getAudioTracks().forEach((track) => { track.enabled = false; });
+
+      // CRITICAL: if the hook unmounted, was disabled (solo / kicked / privacy
+      // cut), or stopCamera() ran while getUserMedia was awaiting hardware or
+      // user consent, stop every track immediately so the camera/mic LED turns
+      // off instead of leaking hardware access indefinitely.
+      if (!mountedRef.current || !enabledRef.current || mediaEpochRef.current !== epoch) {
+        stream.getTracks().forEach((t) => t.stop());
+        if (mountedRef.current && enabledRef.current) {
+          pendingStartRef.current = true;
+        }
+        return;
+      }
+
+      // Apply the current desired mic state (starts muted until GameScreen
+      // enables open mic for MC or push-to-talk).
+      stream.getAudioTracks().forEach((track) => { track.enabled = micEnabledRef.current; });
       localStreamRef.current = stream;
       cameraFailedAtRef.current = 0;
-      permissionDeniedRef.current = false;
-      clearMediaPermissionDenied();
+      permissionDeniedByModeRef.current[mode] = false;
+      clearMediaPermissionDenied(mode);
       setCameraError(null);
       setLocalStream(stream);
       logWebRTC('[Camera] getUserMedia success', {
-        camerasEnabled,
+        camerasEnabled: wantsVideo,
         streamId: stream.id,
         tracks: stream.getTracks().map((t) => ({
           kind: t.kind,
@@ -415,35 +508,49 @@ export function useMeshWebRTC(
         })),
       });
     } catch (err) {
+      if (!mountedRef.current || !enabledRef.current || mediaEpochRef.current !== epoch) {
+        return;
+      }
       const code = cameraErrorCode(err);
       setCameraError(code);
       if (code === 'permission' || code === 'insecure') {
-        permissionDeniedRef.current = true;
-        markMediaPermissionDenied();
+        permissionDeniedByModeRef.current[mode] = true;
+        markMediaPermissionDenied(mode);
       }
       // Log only on the first failure of a cooldown window — not on every
       // retry — so a persistently-busy device doesn't spam the console.
       if (!cameraFailedAtRef.current) {
-        console.error('[Camera] getUserMedia failed', { camerasEnabled, error: err });
+        console.error('[Camera] getUserMedia failed', { camerasEnabled: wantsVideo, error: err });
         sendTelemetry({
           event: 'media_permission',
           game_ref: gameId,
           platform: 'web',
           status: code,
-          cameras_on: camerasEnabled,
+          cameras_on: wantsVideo,
         });
       }
       cameraFailedAtRef.current = Date.now();
     } finally {
       cameraStartingRef.current = false;
+      if (pendingStartRef.current && mountedRef.current && enabledRef.current && !localStreamRef.current) {
+        pendingStartRef.current = false;
+        queueMicrotask(() => {
+          if (mountedRef.current && enabledRef.current && !localStreamRef.current) {
+            void startCameraRef.current();
+          }
+        });
+      }
     }
-  }, [camerasEnabled, gameId]);
+  }, [gameId]);
+
+  useEffect(() => { startCameraRef.current = startCamera; }, [startCamera]);
 
   // -------------------------------------------------------
   // setMicEnabled — toggle whether our mic reaches the other players.
   // Flips the local audio track's `enabled` flag (instant, no renegotiation).
   // -------------------------------------------------------
   const setMicEnabled = useCallback((on: boolean) => {
+    micEnabledRef.current = on;
     const tracks = localStreamRef.current?.getAudioTracks() ?? [];
     tracks.forEach((track) => { track.enabled = on; });
     setMicEnabledState(on);
@@ -477,28 +584,37 @@ export function useMeshWebRTC(
       webrtc_pairs_failed: failed + unknown,
       bytes_sent_total: bytesSent,
       bytes_recv_total: bytesRecv,
-      cameras_enabled_mesh: camerasEnabled,
+      cameras_enabled_mesh: camerasEnabledRef.current,
     };
-  }, [camerasEnabled]);
+  }, []);
 
   // -------------------------------------------------------
-  // stopCamera — cut every feed: close all peer connections and stop our
-  // local tracks. Remote streams clear as each peer closes. The presence
-  // channel is left running so a rematch can re-establish the mesh; only
-  // the media is torn down. `startCamera()` will re-acquire on demand.
+  // stopCamera — cut every feed: invalidate in-flight getUserMedia, close all
+  // peer connections, clear recovery timers, and stop our local tracks.
   // -------------------------------------------------------
   const stopCamera = useCallback(() => {
-    logWebRTC('stopCamera called — tearing down media', { myId });
+    mediaEpochRef.current += 1;
+    const hadPeers = peersRef.current.size > 0;
+    const hadLocal = localStreamRef.current !== null;
+    if (hadPeers || hadLocal) {
+      logWebRTC('stopCamera called — tearing down media', { myId });
+    }
     peersRef.current.forEach((entry) => {
+      if (entry.recoveryTimer) {
+        clearTimeout(entry.recoveryTimer);
+        entry.recoveryTimer = null;
+      }
       entry.localTracksAdded = false;
       try { entry.pc.close(); } catch { /* noop */ }
     });
     peersRef.current.clear();
-    setRemoteStreams({});
-    setConnected({});
-    localStreamRef.current?.getTracks().forEach((t) => t.stop());
-    localStreamRef.current = null;
-    setLocalStream(null);
+    if (hadLocal) {
+      localStreamRef.current?.getTracks().forEach((t) => t.stop());
+      localStreamRef.current = null;
+    }
+    setRemoteStreams((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setConnected((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setLocalStream((prev) => (prev === null ? prev : null));
   }, [myId]);
 
 
@@ -507,13 +623,13 @@ export function useMeshWebRTC(
   // Idempotent (guarded by entry.localTracksAdded). Adding tracks fires the
   // connection's onnegotiationneeded, so calling this AFTER a connection is
   // already open transparently renegotiates and starts sending our media.
-  // This is what makes discovery-before-capture work.
   // -------------------------------------------------------
   const attachLocalTracks = useCallback((entry: PeerConn) => {
     const ls = localStreamRef.current;
-    if (!ls || entry.localTracksAdded) return;
+    if (!ls || entry.localTracksAdded || entry.pc.connectionState === 'closed') return;
     ls.getTracks().forEach((t) => { entry.pc.addTrack(t, ls); });
     entry.localTracksAdded = true;
+    preferVideoCodecs(entry.pc);
     applyBitrateLimit(entry.pc, videoTierForPeerCount(peersRef.current.size).maxBitrateKbps);
     logWebRTC('attached local tracks to peer', { trackKinds: ls.getTracks().map((t) => t.kind) });
   }, []);
@@ -542,17 +658,15 @@ export function useMeshWebRTC(
 
   useEffect(() => {
     // DECOUPLED DISCOVERY: we join the signaling channel + presence as soon as
-    // we have an identity (gameId + myId) — we do NOT wait for the camera.
-    // This means peers discover each other immediately; our media tracks are
-    // attached later, when getUserMedia resolves (see the localStream effect
-    // below), which triggers a renegotiation per peer. This is more robust
-    // than gating discovery on camera permission/startup (the original cause
-    // of "the other player isn't in the channel yet").
-    if (!gameId || !myId) {
-      logWebRTC('mesh effect waiting for identity', {
+    // we have an identity (gameId + myId) AND the mesh is enabled (2+ seated
+    // players, not removed, feeds not cut). We do NOT wait for the camera;
+    // tracks attach when getUserMedia resolves and renegotiate cleanly.
+    if (!gameId || !myId || !enabled) {
+      logWebRTC('mesh effect inactive', {
         gameId: gameId || '(empty)',
         myId: myId || '(empty)',
-        camerasEnabled,
+        enabled,
+        camerasEnabled: camerasEnabledRef.current,
       });
       return;
     }
@@ -560,25 +674,31 @@ export function useMeshWebRTC(
     logWebRTC('mesh effect starting', {
       gameId,
       myId,
-      camerasEnabled,
+      camerasEnabled: camerasEnabledRef.current,
       hasLocalStreamNow: !!localStreamRef.current,
     });
 
     let cancelled = false;
     const peers = peersRef.current;
+    const sessionNonce = makeSessionNonce();
     let statsTimer: ReturnType<typeof setInterval> | null = null;
     let recoveryHandler: (() => void) | null = null;
 
-    let lastTierPeerCount = -1;
+    // Track applied video-track constraints and sender bitrates separately so
+    // an early reconcile before getUserMedia resolves doesn't skip video
+    // constraint scaling once the camera track arrives.
+    let lastVideoTrackId: string | null = null;
+    let lastVideoTierPeerCount = -1;
+    let lastBitrateTierPeerCount = -1;
 
     const adjustQualityForPeerCount = async (peerCount: number) => {
-      if (peerCount === lastTierPeerCount) return;
-      lastTierPeerCount = peerCount;
       const tier = videoTierForPeerCount(peerCount);
-      logWebRTC('adjusting video quality', { peerCount, tier });
+      const videoTrack = localStreamRef.current?.getVideoTracks()[0] ?? null;
 
-      const videoTrack = localStreamRef.current?.getVideoTracks()[0];
-      if (videoTrack) {
+      if (videoTrack && (peerCount !== lastVideoTierPeerCount || videoTrack.id !== lastVideoTrackId)) {
+        lastVideoTierPeerCount = peerCount;
+        lastVideoTrackId = videoTrack.id;
+        logWebRTC('adjusting video quality', { peerCount, tier });
         try {
           await videoTrack.applyConstraints({
             width:     { ideal: tier.width },
@@ -590,8 +710,11 @@ export function useMeshWebRTC(
         }
       }
 
-      for (const [, entry] of peers) {
-        applyBitrateLimit(entry.pc, tier.maxBitrateKbps);
+      if (peerCount !== lastBitrateTierPeerCount) {
+        lastBitrateTierPeerCount = peerCount;
+        for (const [, entry] of peers) {
+          applyBitrateLimit(entry.pc, tier.maxBitrateKbps);
+        }
       }
     };
 
@@ -715,17 +838,40 @@ export function useMeshWebRTC(
         channel.send({ type: 'broadcast', event: 'signal', payload: signal });
       };
 
+      const teardownPeer = (peerId: string) => {
+        const entry = peers.get(peerId);
+        if (!entry) return;
+        if (entry.recoveryTimer) {
+          clearTimeout(entry.recoveryTimer);
+          entry.recoveryTimer = null;
+        }
+        logWebRTC('peer connection TORN DOWN', {
+          peerId,
+          finalConnectionState: entry.pc.connectionState,
+          finalIceState: entry.pc.iceConnectionState,
+        });
+        peers.delete(peerId);
+        try { entry.pc.close(); } catch { /* noop */ }
+        removeRemoteStream(peerId);
+      };
+
       // ---- create (or reuse) the connection to one peer ----
-      const ensurePeer = (peerId: string): PeerConn => {
+      const ensurePeer = (peerId: string, remoteNonce?: string): PeerConn => {
         const existing = peers.get(peerId);
         if (existing) {
-          logWebRTC('ensurePeer reusing existing connection', {
-            peerId,
-            connectionState: existing.pc.connectionState,
-            iceConnectionState: existing.pc.iceConnectionState,
-            signalingState: existing.pc.signalingState,
-          });
-          return existing;
+          if (existing.pc.connectionState !== 'closed') {
+            if (remoteNonce && !existing.remoteNonce) {
+              existing.remoteNonce = remoteNonce;
+            }
+            logWebRTC('ensurePeer reusing existing connection', {
+              peerId,
+              connectionState: existing.pc.connectionState,
+              iceConnectionState: existing.pc.iceConnectionState,
+              signalingState: existing.pc.signalingState,
+            });
+            return existing;
+          }
+          teardownPeer(peerId);
         }
 
         const pc = new RTCPeerConnection({ iceServers });
@@ -733,10 +879,16 @@ export function useMeshWebRTC(
           pc,
           makingOffer: false,
           ignoreOffer: false,
+          isSettingRemoteAnswerPending: false,
           // Deterministic politeness: lower id yields on a collision.
           polite: myId < peerId,
+          remoteNonce,
+          remoteStream: null,
           pendingCandidates: [],
           localTracksAdded: false,
+          signalQueue: Promise.resolve(),
+          recoveryTimer: null,
+          restartAttempts: 0,
         };
         peers.set(peerId, entry);
 
@@ -759,29 +911,29 @@ export function useMeshWebRTC(
         applyBitrateLimit(pc, currentTier.maxBitrateKbps);
 
         pc.ontrack = (event) => {
-          const [stream] = event.streams;
+          if (cancelled || peers.get(peerId) !== entry) return;
+          // Native iOS / libwebrtc peers may emit tracks with an empty
+          // event.streams array — synthesize/append to a per-peer MediaStream
+          // instead of dropping the track.
+          let stream = event.streams[0] ?? entry.remoteStream;
+          if (!stream) {
+            stream = new MediaStream();
+          }
+          if (!event.streams[0] && !stream.getTracks().some((t) => t.id === event.track.id)) {
+            stream.addTrack(event.track);
+          }
+          entry.remoteStream = stream;
           logWebRTC('ontrack fired', {
             peerId,
-            streamId: stream?.id ?? '(no stream)',
+            streamId: stream.id,
             trackCount: event.streams.length,
-            tracks: event.track
-              ? [{ kind: event.track.kind, id: event.track.id, readyState: event.track.readyState }]
-              : [],
+            tracks: [{ kind: event.track.kind, id: event.track.id, readyState: event.track.readyState }],
           });
-          if (stream) {
-            logWebRTC('storing remote stream in React state', {
-              peerId,
-              streamId: stream.id,
-              videoTracks: stream.getVideoTracks().length,
-              audioTracks: stream.getAudioTracks().length,
-            });
-            setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
-          } else {
-            console.warn('[WebRTC] ontrack received but no stream in event.streams', { peerId });
-          }
+          setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
         };
 
         pc.onicecandidate = ({ candidate }) => {
+          if (cancelled || peers.get(peerId) !== entry) return;
           if (candidate) {
             const type = candidateType(candidate.candidate);
             logSignaling('local ICE candidate gathered', {
@@ -806,26 +958,9 @@ export function useMeshWebRTC(
           }
         };
 
-        // Prefer VP9 for better compression at lower bitrates.
-        try {
-          const transceivers = pc.getTransceivers();
-          for (const t of transceivers) {
-            if (t.sender.track?.kind !== 'video') continue;
-            if (typeof RTCRtpTransceiver !== 'undefined' && 'setCodecPreferences' in t) {
-              const codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? [];
-              const vp9  = codecs.filter((c) => c.mimeType === 'video/VP9');
-              const h264 = codecs.filter((c) => c.mimeType === 'video/H264');
-              const rest = codecs.filter((c) => c.mimeType !== 'video/VP9' && c.mimeType !== 'video/H264');
-              if (vp9.length > 0) {
-                t.setCodecPreferences([...vp9, ...h264, ...rest]);
-              }
-            }
-          }
-        } catch {
-          // setCodecPreferences not supported in all browsers — non-fatal
-        }
-
         pc.onnegotiationneeded = async () => {
+          if (cancelled || peers.get(peerId) !== entry) return;
+          if (entry.makingOffer || pc.signalingState !== 'stable') return;
           logWebRTC('onnegotiationneeded', {
             peerId,
             signalingState: pc.signalingState,
@@ -834,6 +969,7 @@ export function useMeshWebRTC(
           try {
             entry.makingOffer = true;
             await pc.setLocalDescription();
+            if (cancelled || peers.get(peerId) !== entry) return;
             if (pc.localDescription) {
               sendSignal({
                 type: pc.localDescription.type as 'offer',
@@ -849,32 +985,91 @@ export function useMeshWebRTC(
           }
         };
 
+        const schedulePeerRecovery = (delayMs: number, mode: 'restart' | 'polite-recover') => {
+          if (entry.recoveryTimer) return;
+          entry.recoveryTimer = setTimeout(() => {
+            entry.recoveryTimer = null;
+            if (cancelled || peers.get(peerId) !== entry) return;
+            const stillBroken =
+              pc.connectionState === 'failed' ||
+              pc.iceConnectionState === 'failed' ||
+              (mode === 'restart' && pc.iceConnectionState === 'disconnected');
+            if (!stillBroken) return;
+
+            if (entry.restartAttempts < 3) {
+              entry.restartAttempts += 1;
+              logWebRTC('recovering peer connection via restartIce', {
+                peerId,
+                polite: entry.polite,
+                attempt: entry.restartAttempts,
+              });
+              try {
+                pc.restartIce();
+              } catch (err) {
+                console.error('[WebRTC] restartIce failed', { peerId, err });
+              }
+              return;
+            }
+
+            // Retries exhausted — rebuild a clean RTCPeerConnection if the peer
+            // is still present in the channel.
+            const state = channel.presenceState() as Record<string, unknown[]>;
+            if (peerId in state) {
+              const nonce = entry.remoteNonce;
+              logWebRTC('rebuilding peer connection after repeated ICE failures', { peerId });
+              teardownPeer(peerId);
+              ensurePeer(peerId, nonce);
+            }
+          }, delayMs);
+        };
+
         pc.onconnectionstatechange = () => {
+          if (cancelled || peers.get(peerId) !== entry) return;
           const state = pc.connectionState;
           logWebRTC('connectionStateChange', { peerId, state, polite: entry.polite });
           setConnected((prev) => ({ ...prev, [peerId]: state === 'connected' }));
+          if (state === 'connected') {
+            if (entry.recoveryTimer) {
+              clearTimeout(entry.recoveryTimer);
+              entry.recoveryTimer = null;
+            }
+            entry.restartAttempts = 0;
+            return;
+          }
           // Do NOT clear cameraError here — peer connect ≠ local mic/camera
           // permission. Only a successful getUserMedia clears that error.
-          if (state === 'failed' && !entry.polite) {
-            logWebRTC('connection failed — impolite peer restarting ICE', { peerId });
-            try { pc.restartIce(); } catch (err) { console.error('[WebRTC] restartIce failed', { peerId, err }); }
+          if (state === 'failed') {
+            if (!entry.polite) {
+              schedulePeerRecovery(200, 'restart');
+            } else {
+              // Give the impolite peer first crack at restartIce, then recover
+              // from the polite side too so the pair never stays dead forever.
+              schedulePeerRecovery(4000, 'polite-recover');
+            }
           }
         };
 
         pc.oniceconnectionstatechange = () => {
+          if (cancelled || peers.get(peerId) !== entry) return;
           logWebRTC('iceConnectionStateChange', {
             peerId,
             iceConnectionState: pc.iceConnectionState,
             connectionState: pc.connectionState,
             polite: entry.polite,
           });
+          if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+            if (entry.recoveryTimer) {
+              clearTimeout(entry.recoveryTimer);
+              entry.recoveryTimer = null;
+            }
+            entry.restartAttempts = 0;
+            return;
+          }
           if (pc.iceConnectionState === 'disconnected' && !entry.polite) {
             logWebRTC('ICE disconnected — scheduling restartIce in 2s', { peerId });
-            setTimeout(() => {
-              if (!cancelled && pc.iceConnectionState === 'disconnected') {
-                try { pc.restartIce(); } catch (err) { console.error('[WebRTC] restartIce failed', { peerId, err }); }
-              }
-            }, 2000);
+            schedulePeerRecovery(2000, 'restart');
+          } else if (pc.iceConnectionState === 'failed') {
+            schedulePeerRecovery(entry.polite ? 4000 : 200, entry.polite ? 'polite-recover' : 'restart');
           }
         };
 
@@ -889,21 +1084,9 @@ export function useMeshWebRTC(
         return entry;
       };
 
-      const teardownPeer = (peerId: string) => {
-        const entry = peers.get(peerId);
-        if (!entry) return;
-        logWebRTC('peer connection TORN DOWN', {
-          peerId,
-          finalConnectionState: entry.pc.connectionState,
-          finalIceState: entry.pc.iceConnectionState,
-        });
-        try { entry.pc.close(); } catch { /* noop */ }
-        peers.delete(peerId);
-        removeRemoteStream(peerId);
-      };
-
-      // ---- incoming routed signals (Perfect Negotiation core) ----
-      channel.on('broadcast', { event: 'signal' }, async ({ payload }) => {
+      // ---- incoming routed signals (serialized Perfect Negotiation core) ----
+      channel.on('broadcast', { event: 'signal' }, ({ payload }) => {
+        if (cancelled) return;
         const signal = payload as WebRTCSignal;
         logSignaling('RECV (broadcast)', {
           type: signal.type,
@@ -922,93 +1105,137 @@ export function useMeshWebRTC(
         }
 
         const entry = ensurePeer(signal.from);
-        const { pc } = entry;
+        // Serialize all SDP / ICE operations for this peer so back-to-back
+        // broadcast frames never interleave across await points.
+        entry.signalQueue = entry.signalQueue
+          .then(async () => {
+            if (cancelled || peers.get(signal.from) !== entry) return;
+            const { pc } = entry;
+            if (pc.connectionState === 'closed') return;
 
-        try {
-          if (signal.type === 'offer' || signal.type === 'answer') {
-            const description = signal.payload as RTCSessionDescriptionInit;
-            const offerCollision =
-              description.type === 'offer' &&
-              (entry.makingOffer || pc.signalingState !== 'stable');
+            if (signal.type === 'offer' || signal.type === 'answer') {
+              const description = signal.payload as RTCSessionDescriptionInit;
+              const readyForOffer =
+                !entry.makingOffer &&
+                (pc.signalingState === 'stable' || entry.isSettingRemoteAnswerPending);
+              const offerCollision = description.type === 'offer' && !readyForOffer;
 
-            entry.ignoreOffer = !entry.polite && offerCollision;
-            logSignaling('handling SDP', {
-              from: signal.from,
-              sdpType: description.type,
-              signalingState: pc.signalingState,
-              makingOffer: entry.makingOffer,
-              polite: entry.polite,
-              offerCollision,
-              ignoreOffer: entry.ignoreOffer,
-            });
-            if (entry.ignoreOffer) {
-              logSignaling('IGNORE offer — impolite side yielding to collision', { from: signal.from });
-              return;
-            }
-
-            await pc.setRemoteDescription(description);
-            logSignaling('setRemoteDescription OK', {
-              from: signal.from,
-              sdpType: description.type,
-              newSignalingState: pc.signalingState,
-            });
-
-            // Flush any ICE candidates that arrived before this description.
-            if (entry.pendingCandidates.length > 0) {
-              const queued = entry.pendingCandidates;
-              entry.pendingCandidates = [];
-              logSignaling('flushing buffered ICE candidates', {
+              entry.ignoreOffer = !entry.polite && offerCollision;
+              logSignaling('handling SDP', {
                 from: signal.from,
-                count: queued.length,
+                sdpType: description.type,
+                signalingState: pc.signalingState,
+                makingOffer: entry.makingOffer,
+                polite: entry.polite,
+                offerCollision,
+                ignoreOffer: entry.ignoreOffer,
               });
-              for (const c of queued) {
-                try { await pc.addIceCandidate(new RTCIceCandidate(c)); }
-                catch (err) { console.warn('[Signaling] flushed candidate failed', { from: signal.from, err }); }
+              if (entry.ignoreOffer) {
+                // Drop buffered candidates belonging to the ignored offer.
+                entry.pendingCandidates = [];
+                logSignaling('IGNORE offer — impolite side yielding to collision', { from: signal.from });
+                return;
               }
-            }
 
-            if (description.type === 'offer') {
-              await pc.setLocalDescription();
-              if (pc.localDescription) {
-                sendSignal({
-                  type: pc.localDescription.type as 'answer',
-                  from: myId,
-                  to: signal.from,
-                  payload: pc.localDescription.toJSON(),
-                });
-              }
-            }
-          } else if (signal.type === 'ice-candidate') {
-            const candidate = signal.payload as RTCIceCandidateInit;
-            // If the remote description isn't set yet, the candidate can't be
-            // added — buffer it and flush after setRemoteDescription. Dropping
-            // it (old behavior) is what caused one-way / missing video.
-            if (!pc.remoteDescription) {
-              entry.pendingCandidates.push(candidate);
-              logSignaling('buffering remote ICE candidate (no remoteDescription yet)', {
-                from: signal.from,
-                type: candidateType(candidate.candidate),
-                queued: entry.pendingCandidates.length,
-              });
-            } else {
+              entry.isSettingRemoteAnswerPending = description.type === 'answer';
               try {
-                await pc.addIceCandidate(new RTCIceCandidate(candidate));
-                logSignaling('addIceCandidate OK', {
+                await pc.setRemoteDescription(description);
+              } finally {
+                entry.isSettingRemoteAnswerPending = false;
+              }
+              if (cancelled || peers.get(signal.from) !== entry) return;
+
+              logSignaling('setRemoteDescription OK', {
+                from: signal.from,
+                sdpType: description.type,
+                newSignalingState: pc.signalingState,
+              });
+
+              // Flush any ICE candidates that arrived before this description.
+              if (entry.pendingCandidates.length > 0) {
+                const queued = entry.pendingCandidates;
+                entry.pendingCandidates = [];
+                logSignaling('flushing buffered ICE candidates', {
+                  from: signal.from,
+                  count: queued.length,
+                });
+                for (const c of queued) {
+                  if (cancelled || peers.get(signal.from) !== entry) return;
+                  try { await pc.addIceCandidate(new RTCIceCandidate(c)); }
+                  catch (err) { console.warn('[Signaling] flushed candidate failed', { from: signal.from, err }); }
+                }
+              }
+
+              if (description.type === 'offer') {
+                await pc.setLocalDescription();
+                if (cancelled || peers.get(signal.from) !== entry) return;
+                if (pc.localDescription) {
+                  sendSignal({
+                    type: pc.localDescription.type as 'answer',
+                    from: myId,
+                    to: signal.from,
+                    payload: pc.localDescription.toJSON(),
+                  });
+                }
+              }
+            } else if (signal.type === 'ice-candidate') {
+              const candidate = signal.payload as RTCIceCandidateInit;
+              if (entry.ignoreOffer && !pc.remoteDescription) {
+                return;
+              }
+              // Buffer while remoteDescription isn't applied yet or while an
+              // offer/answer handshake is mid-flight.
+              if (!pc.remoteDescription || entry.makingOffer || entry.isSettingRemoteAnswerPending) {
+                if (entry.pendingCandidates.length < MAX_PENDING_CANDIDATES) {
+                  entry.pendingCandidates.push(candidate);
+                }
+                logSignaling('buffering remote ICE candidate', {
                   from: signal.from,
                   type: candidateType(candidate.candidate),
-                  candidate: candidate.candidate?.slice(0, 60),
+                  queued: entry.pendingCandidates.length,
                 });
-              } catch (err) {
-                if (!entry.ignoreOffer) {
-                  console.error('[Signaling] addIceCandidate failed', { from: signal.from, error: err });
+              } else {
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(candidate));
+                  logSignaling('addIceCandidate OK', {
+                    from: signal.from,
+                    type: candidateType(candidate.candidate),
+                    candidate: candidate.candidate?.slice(0, 60),
+                  });
+                } catch (err) {
+                  if (!entry.ignoreOffer) {
+                    console.error('[Signaling] addIceCandidate failed', { from: signal.from, error: err });
+                  }
                 }
               }
             }
-          }
-        } catch (err) {
-          console.error('[Signaling] signal handling error', { from: signal.from, type: signal.type, error: err });
-        }
+          })
+          .catch((err) => {
+            console.error('[Signaling] signal handling error', {
+              from: signal.from,
+              type: signal.type,
+              error: err,
+            });
+          });
       });
+
+      // Extract the latest session nonce announced by a peer in Presence.
+      const extractPresenceNonce = (metas: unknown[]): string | undefined => {
+        if (!Array.isArray(metas) || metas.length === 0) return undefined;
+        let bestNonce: string | undefined;
+        let bestAt = -Infinity;
+        for (const m of metas) {
+          if (!m || typeof m !== 'object') continue;
+          const rec = m as Record<string, unknown>;
+          const nonce = typeof rec.nonce === 'string' && rec.nonce.length > 0 ? rec.nonce : undefined;
+          const at = typeof rec.at === 'number' ? rec.at : 0;
+          if (nonce && at >= bestAt) {
+            bestAt = at;
+            bestNonce = nonce;
+          }
+        }
+        return bestNonce;
+      };
 
       // ---- presence: connect to everyone online, drop those who leave ----
       const reconcile = () => {
@@ -1025,11 +1252,26 @@ export function useMeshWebRTC(
           console.warn('[Signaling] ⚠ ALONE in channel — no other peer is present on webrtc:' + gameId + ' right now.');
         }
 
-        // Open a connection to any newly-present peer.
+        // Open a connection to any newly-present peer, or rebuild if their
+        // session nonce changed (fast browser reload before Presence leave).
         online.forEach((peerId) => {
-          if (peerId !== myId && !peers.has(peerId)) {
+          if (peerId === myId) return;
+          const latestNonce = extractPresenceNonce(state[peerId]);
+          const existing = peers.get(peerId);
+          if (!existing) {
             logSignaling('presence: new peer online — opening connection', { peerId });
-            ensurePeer(peerId);
+            ensurePeer(peerId, latestNonce);
+            return;
+          }
+          if (
+            existing.pc.connectionState === 'closed' ||
+            (latestNonce && existing.remoteNonce && existing.remoteNonce !== latestNonce)
+          ) {
+            logSignaling('presence: peer reloaded (new nonce) — rebuilding connection', { peerId });
+            teardownPeer(peerId);
+            ensurePeer(peerId, latestNonce);
+          } else if (latestNonce && !existing.remoteNonce) {
+            existing.remoteNonce = latestNonce;
           }
         });
         // Tear down peers that have gone offline.
@@ -1041,8 +1283,8 @@ export function useMeshWebRTC(
         });
 
         // Scale video quality to the current mesh size.
-        const activePeers = [...online].filter((id) => id !== myId).length;
-        adjustQualityForPeerCount(activePeers);
+        const activePeers = others.length;
+        void adjustQualityForPeerCount(activePeers);
       };
 
       channel.on('presence', { event: 'sync' }, () => {
@@ -1059,23 +1301,29 @@ export function useMeshWebRTC(
       });
 
       channel.subscribe(async (status) => {
+        if (cancelled) return;
         logSignaling('broadcast channel status', { status, channel: `webrtc:${gameId}`, myId });
         if (status === 'SUBSCRIBED') {
-          await channel.track({ id: myId, at: Date.now() });
+          try {
+            await channel.track({ id: myId, at: Date.now(), nonce: sessionNonce });
+          } catch {
+            // Channel may have closed while tracking.
+          }
+          // CRITICAL: stop immediately if cleaned up while track() awaited —
+          // otherwise statsTimer and window/document listeners leak forever.
+          if (cancelled) return;
           logSignaling('presence tracked', { myId });
 
           // Begin periodic diagnostics + SELF-HEALING discovery once we're on
-          // the channel. Every tick we re-run reconcile(): if the other peer
-          // is present in the channel but we somehow never opened a connection
-          // (a dropped presence 'join' event, a reload race, etc.), this picks
-          // them up within a few seconds instead of needing a manual rematch.
+          // the channel.
           if (!statsTimer) {
             statsTimer = setInterval(() => {
+              if (cancelled) return;
               reconcile(); // self-healing discovery (always runs)
               // Diagnostics only — skipped entirely (no getStats cost) unless debugging.
               if (!WEBRTC_DEBUG) return;
               if (peers.size > 0) {
-                logStats();
+                void logStats();
               } else {
                 const keys = Object.keys(channel.presenceState() as Record<string, unknown[]>);
                 logWebRTC(`heartbeat — me=${myId} | channel=webrtc:${gameId} | members=[${keys.join(', ')}] (waiting for another peer)`);
@@ -1083,18 +1331,16 @@ export function useMeshWebRTC(
             }, 3000);
           }
 
-          // RECOVERY: when the page returns to the foreground (mobile users
-          // reopening a backgrounded tab — exactly the case where one side was
-          // missing from presence) or the network comes back, make sure the
-          // camera is running, RE-ANNOUNCE our presence so other clients get a
-          // fresh 'join', and reconcile so we reconnect to anyone already here.
+          // RECOVERY: when the page returns to the foreground or network comes
+          // back, make sure the camera is running (ONLY while mesh is enabled),
+          // re-announce presence, and reconcile.
           if (!recoveryHandler) {
             recoveryHandler = () => {
-              if (cancelled) return;
+              if (cancelled || !enabledRef.current) return;
               if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
               logSignaling('recovery: page visible / online — re-announcing presence + reconciling', { myId });
-              startCamera({ force: true });
-              channel.track({ id: myId, at: Date.now() }).catch(() => { /* noop */ });
+              void startCamera({ force: true });
+              channel.track({ id: myId, at: Date.now(), nonce: sessionNonce }).catch(() => { /* noop */ });
               reconcile();
             };
             document.addEventListener('visibilitychange', recoveryHandler);
@@ -1108,11 +1354,12 @@ export function useMeshWebRTC(
       });
     }
 
-    setup();
+    void setup();
 
     return () => {
       logWebRTC('mesh effect cleanup', { myId, peerCount: peers.size });
       cancelled = true;
+      mediaEpochRef.current += 1;
       if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
       if (recoveryHandler) {
         document.removeEventListener('visibilitychange', recoveryHandler);
@@ -1120,30 +1367,51 @@ export function useMeshWebRTC(
         window.removeEventListener('focus', recoveryHandler);
         recoveryHandler = null;
       }
-      peers.forEach((entry) => { try { entry.pc.close(); } catch { /* noop */ } });
+      peers.forEach((entry) => {
+        if (entry.recoveryTimer) {
+          clearTimeout(entry.recoveryTimer);
+          entry.recoveryTimer = null;
+        }
+        try { entry.pc.close(); } catch { /* noop */ }
+      });
       peers.clear();
-      setRemoteStreams({});
-      setConnected({});
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((t) => t.stop());
+        localStreamRef.current = null;
+      }
+      setLocalStream((prev) => (prev === null ? prev : null));
+      setRemoteStreams((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setConnected((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       if (channelRef.current) {
-        supabase.removeChannel(channelRef.current);
+        const ch = channelRef.current;
         channelRef.current = null;
+        void ch.untrack().catch(() => { /* noop */ });
+        supabase.removeChannel(ch);
       }
     };
-  // NOTE: deps are ONLY [gameId, myId] — the mesh/presence channel is tied to
-  // our identity, NOT to the camera. The camera arriving later is handled by
-  // the separate effect below (no channel teardown/rebuild on camera start).
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- camerasEnabled + attachLocalTracks are stable; omit to avoid re-running the mesh
-  }, [gameId, myId]);
+  // NOTE: deps are [gameId, myId, enabled] — the mesh/presence channel is tied
+  // to our identity and enabled state (solo / kicked / privacy cut tear down
+  // everything cleanly), NOT to localStream arrival.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- attachLocalTracks & startCamera are stable per gameId
+  }, [gameId, myId, enabled]);
 
   // -------------------------------------------------------
   // Camera-ready effect: once getUserMedia resolves, push our tracks into any
-  // peer connections that were opened before the camera was ready. addTrack()
-  // triggers each connection's onnegotiationneeded, so this renegotiates and
-  // starts sending our media without tearing anything down.
+  // peer connections that were opened before the camera was ready, and apply
+  // the current peer-count quality tier to the newly captured video track.
   // -------------------------------------------------------
   useEffect(() => {
     if (!localStream) return;
     peersRef.current.forEach((entry) => { attachLocalTracks(entry); });
+    const videoTrack = localStream.getVideoTracks()[0];
+    if (videoTrack && peersRef.current.size > 0) {
+      const tier = videoTierForPeerCount(peersRef.current.size);
+      void videoTrack.applyConstraints({
+        width:     { ideal: tier.width },
+        height:    { ideal: tier.height },
+        frameRate: { ideal: tier.frameRate },
+      }).catch(() => { /* non-fatal */ });
+    }
   }, [localStream, attachLocalTracks]);
 
   // -------------------------------------------------------
@@ -1151,6 +1419,7 @@ export function useMeshWebRTC(
   // -------------------------------------------------------
   useEffect(() => {
     return () => {
+      mediaEpochRef.current += 1;
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
       localStreamRef.current = null;
     };

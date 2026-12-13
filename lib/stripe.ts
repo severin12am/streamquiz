@@ -56,6 +56,31 @@ export function isStaleModeCustomerError(err: unknown): boolean {
   return (
     err.code === 'resource_missing' &&
     typeof err.message === 'string' &&
-    err.message.includes('a similar object exists in')
+    (err.message.includes('a similar object exists in') ||
+      err.message.includes('No such customer'))
   );
+}
+
+export function isDeletedStripeCustomer(
+  customer: Stripe.Customer | Stripe.DeletedCustomer,
+): boolean {
+  return Boolean((customer as { deleted?: boolean }).deleted);
+}
+
+/**
+ * Trusted origin for Stripe Checkout/Portal redirect URLs.
+ * Never trusts an arbitrary Host header in production if NEXT_PUBLIC_SITE_URL is unset.
+ */
+export function trustedSiteOrigin(req: Request): string {
+  const configured = process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  try {
+    const parsed = new URL(req.url);
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall through to canonical production origin.
+  }
+  return 'https://whosmarter.com';
 }

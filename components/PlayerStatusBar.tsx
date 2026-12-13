@@ -13,6 +13,7 @@
 // ============================================================
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useLocale } from '@/context/LocaleProvider';
 import type { Player, GamePhase } from '@/lib/types';
 import { playerColor } from '@/lib/player-colors';
 
@@ -49,8 +50,10 @@ export default function PlayerStatusBar({
   canKick = false,
   onKick,
 }: PlayerStatusBarProps) {
+  const { t } = useLocale();
   // Flash a score that just changed.
   const prevScores = useRef<Record<string, number>>({});
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [flashing, setFlashing] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -63,10 +66,19 @@ export default function PlayerStatusBar({
     }
     if (Object.keys(changed).length > 0) {
       setFlashing((f) => ({ ...f, ...changed }));
-      const t = setTimeout(() => setFlashing({}), 800);
-      return () => clearTimeout(t);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = setTimeout(() => {
+        flashTimerRef.current = null;
+        setFlashing({});
+      }, 800);
     }
   }, [players]);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    };
+  }, []);
 
   // During an open answer phase the circle reflects who has answered.
   const showAnswered = phase === 'question' || phase === 'answering';
@@ -77,7 +89,7 @@ export default function PlayerStatusBar({
   // Per-chip class: inline-flex so chips can wrap around a float (mobile),
   // otherwise a flex item inside a flex-wrap row (desktop).
   const chipClass = inline
-    ? 'inline-flex items-center gap-1.5 rounded-full px-2 py-1 mr-1.5 mb-1.5 align-middle'
+    ? 'inline-flex items-center gap-1.5 rounded-full px-2 py-1 me-1.5 mb-1.5 align-middle'
     : 'flex items-center gap-1.5 rounded-full px-2 py-1';
 
   const chips = ranked.map((p) => {
@@ -119,12 +131,12 @@ export default function PlayerStatusBar({
         {canKick && onKick && p.role === 'player' && (
           <button
             type="button"
-            title="Remove"
+            title={t('lobby.removePlayer')}
             onClick={(e) => {
               e.stopPropagation();
               onKick(p);
             }}
-            className="ml-0.5 text-[10px] font-bold leading-none opacity-80 hover:opacity-100"
+            className="ms-0.5 text-[10px] font-bold leading-none opacity-80 hover:opacity-100"
             style={{ color: 'var(--wrong)' }}
           >
             ×

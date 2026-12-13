@@ -21,6 +21,15 @@ const BASE_MS = 42_000;
 
 type Kpi = { label: string; value: string };
 
+function initialPlayhead(packets: OpsPacket[], defaultFlowId: string | null): number {
+  const matching = defaultFlowId ? packets.filter((p) => p.flowId === defaultFlowId) : packets;
+  const pool = matching.length > 0 ? matching : packets;
+  if (pool.length === 0) return 0.06;
+  const minT = Math.min(...pool.map((p) => p.t));
+  // Offset slightly past spawn so the dot is partway along its path on first paint.
+  return Math.min(0.99, Math.max(0, minT + 0.03));
+}
+
 export default function OpsMapApp({
   mode,
   packets,
@@ -28,6 +37,7 @@ export default function OpsMapApp({
   kpis,
   banner,
   extraControls,
+  onSelectNumbers,
 }: {
   mode: OpsMode;
   packets: OpsPacket[];
@@ -35,49 +45,42 @@ export default function OpsMapApp({
   kpis?: Kpi[];
   banner?: string | null;
   extraControls?: ReactNode;
+  onSelectNumbers?: () => void;
 }) {
   const [flowId, setFlowId] = useState<string | null>('create');
   const [moduleId, setModuleId] = useState<string | null>(null);
   const [packetId, setPacketId] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
-  const [playhead, setPlayhead] = useState(0);
+  const [playhead, setPlayhead] = useState(() => initialPlayhead(packets, 'create'));
   const [pan, setPan] = useState({ x: 0, y: 0, scale: 1 });
-  const playheadRef = useRef(0);
-  const playingRef = useRef(false);
+  const playheadRef = useRef(playhead);
   const speedRef = useRef(speed);
 
-  useEffect(() => {
-    playheadRef.current = playhead;
-  }, [playhead]);
-  useEffect(() => {
-    playingRef.current = playing;
-  }, [playing]);
   useEffect(() => {
     speedRef.current = speed;
   }, [speed]);
 
   useEffect(() => {
+    if (!playing) return;
     let raf = 0;
     let last = performance.now();
     let lastPaint = 0;
     const tick = (now: number) => {
-      const dt = now - last;
+      const dt = Math.min(Math.max(0, now - last), 100);
       last = now;
-      if (playingRef.current) {
-        const next = playheadRef.current + dt / (BASE_MS / speedRef.current);
-        const wrapped = next >= 1 ? 0 : next;
-        playheadRef.current = wrapped;
-        if (now - lastPaint > 32) {
-          lastPaint = now;
-          setPlayhead(wrapped);
-        }
+      const next = playheadRef.current + dt / (BASE_MS / speedRef.current);
+      const wrapped = next >= 1 ? next - 1 : next;
+      playheadRef.current = wrapped;
+      if (now - lastPaint > 32) {
+        lastPaint = now;
+        setPlayhead(wrapped);
       }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [playing]);
 
   const visiblePackets = useMemo(() => {
     if (!flowId) return packets;
@@ -203,7 +206,9 @@ export default function OpsMapApp({
             >
               Map
             </Link>
-            <Link href="/ops/telemetry">Numbers</Link>
+            <Link href="/ops/telemetry" onClick={onSelectNumbers}>
+              Numbers
+            </Link>
           </nav>
         </div>
       </header>
@@ -393,9 +398,9 @@ function DetailPanel({
         <p className={styles.detailBody}>{flow.summary}</p>
         <h2 style={{ marginTop: '1.1rem' }}>Hops</h2>
         <ul className={styles.files}>
-          {flow.hops.map((id) => {
+          {flow.hops.map((id, i) => {
             const m = MODULE_BY_ID[id];
-            return <li key={id}>{m ? `${m.code}  ${m.name}` : id}</li>;
+            return <li key={`${id}-${i}`}>{m ? `${m.code}  ${m.name}` : id}</li>;
           })}
         </ul>
       </>

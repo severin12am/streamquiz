@@ -7,7 +7,8 @@
 // seated. Host can remove guests. Everyone is auto-seated on arrival.
 // ============================================================
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { QRCodeSVG } from 'qrcode.react';
 import { useLocale } from '@/context/LocaleProvider';
 import { MAX_PLAYERS, type Player } from '@/lib/types';
@@ -26,20 +27,55 @@ interface LobbyProps {
   full:      boolean;
   /** Game listed in Browse open games (host badge). */
   isPublic?: boolean;
+  /** True when rematch fell back to replaying the same questions (402 quota). */
+  rematchQuotaExceeded?: boolean;
   onStart:   () => void;
   onJoin:    (name: string) => Promise<void> | void;
   /** Host removes a guest (kick API). */
   onKick?:   (player: Player) => Promise<void> | void;
 }
 
+async function copyTextSafely(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (HTTP/Safari/permissions).
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function Lobby({
-  players, me, asHost, shareLink, full, isPublic, onStart, onJoin, onKick,
+  players, me, asHost, shareLink, full, isPublic, rematchQuotaExceeded = false, onStart, onJoin, onKick,
 }: LobbyProps) {
   const { t } = useLocale();
   const [copied, setCopied] = useState(false);
   const [name, setName]     = useState(() => getSavedName());
   const [kickingId, setKickingId] = useState<string | null>(null);
   const [kickError, setKickError] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const seated   = !!me;
   const isHost   = me ? me.role === 'host' : asHost;
@@ -52,7 +88,7 @@ export default function Lobby({
     if (me?.name) setName(me.name);
   }, [me?.id, me?.name]);
 
-  async function handleNameBlur() {
+  async function flushNameRename() {
     if (!me) return;
     const trimmed = name.trim();
     if (!trimmed) {
@@ -62,6 +98,24 @@ export default function Lobby({
     if (trimmed === me.name) return;
     saveName(trimmed);
     await onJoin(trimmed);
+  }
+
+  async function handleCopyInvite() {
+    playSound('click');
+    const ok = await copyTextSafely(shareLink);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
+  }
+
+  async function handleStartClick() {
+    await flushNameRename();
+    playSound('click');
+    onStart();
   }
 
   async function handleKick(p: Player) {
@@ -113,7 +167,7 @@ export default function Lobby({
               <span className="text-sm font-medium text-[var(--text-primary)] truncate">
                 {p.name}
               </span>
-              <span className="ml-auto flex items-center gap-2 text-[10px] uppercase tracking-wider">
+              <span className="ms-auto flex items-center gap-2 text-[10px] uppercase tracking-wider">
                 {p.role === 'host' && (
                   <span className="font-semibold" style={{ color: 'var(--gold)' }}>
                     {t('lobby.host')}
@@ -157,6 +211,24 @@ export default function Lobby({
           <p className="text-sm text-center" style={{ color: 'var(--wrong)' }}>{kickError}</p>
         )}
 
+        {isHost && rematchQuotaExceeded && (
+          <div
+            className="rounded-xl px-4 py-3 text-center flex flex-col gap-2"
+            style={{ background: 'rgba(47,125,119,0.08)', border: '1px solid var(--accent)' }}
+          >
+            <p className="text-xs text-[var(--text-secondary)]">
+              {t('billing.rematchQuotaExceeded')}
+            </p>
+            <Link
+              href="/upgrade"
+              className="text-xs font-semibold underline"
+              style={{ color: 'var(--accent)' }}
+            >
+              {t('billing.seePlans')}
+            </Link>
+          </div>
+        )}
+
         {/* ---- Invite link + QR (host) ---- */}
         {isHost && (
           <div className="flex flex-col items-center gap-3">
@@ -173,12 +245,8 @@ export default function Lobby({
                     {shareLink}
                   </span>
                   <button
-                    onClick={() => {
-                      navigator.clipboard.writeText(shareLink);
-                      playSound('click');
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    }}
+                    type="button"
+                    onClick={() => { void handleCopyInvite(); }}
                     className={`keycap keycap-secondary keycap-compact flex-shrink-0 font-semibold${copied ? ' text-[var(--correct)]' : ''}`}
                   >
                     {copied ? t('create.copied') : t('create.copy')}
@@ -213,7 +281,14 @@ export default function Lobby({
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                onBlur={() => { void handleNameBlur(); }}
+                onBlur={() => { void flushNameRename(); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void flushNameRename();
+                    e.currentTarget.blur();
+                  }
+                }}
                 placeholder={t('join.namePlaceholder')}
                 maxLength={24}
                 className="keycap-input w-full rounded-xl px-4 py-3 text-[var(--text-primary)] text-base text-center"
@@ -221,7 +296,8 @@ export default function Lobby({
             </div>
             {isHost ? (
               <button
-                onClick={() => { playSound('click'); onStart(); }}
+                type="button"
+                onClick={() => { void handleStartClick(); }}
                 disabled={!canStart}
                 className="keycap keycap-primary w-full py-3.5 rounded-xl font-semibold text-base text-white"
               >

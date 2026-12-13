@@ -8,24 +8,34 @@ const INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
 /** Stable public pages from the sitemap (not ephemeral /game/ rooms). */
 export const PUBLIC_SITE_URLS = [
   `${SITE_ORIGIN}/`,
+  `${SITE_ORIGIN}/upgrade`,
   `${SITE_ORIGIN}/support`,
   `${SITE_ORIGIN}/privacy`,
   `${SITE_ORIGIN}/terms`,
   `${SITE_ORIGIN}/refund-policy`,
 ] as const;
 
+function isSameOriginUrl(u: string): boolean {
+  try {
+    return new URL(u).origin === SITE_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fire-and-forget IndexNow submission. Never throws to callers.
  * Safe to call with `void notifyIndexNow([...])`.
  */
 export async function notifyIndexNow(urls: string[]): Promise<void> {
-  const urlList = [...new Set(urls.filter((u) => u.startsWith(SITE_ORIGIN)))];
+  const urlList = [...new Set(urls.filter(isSameOriginUrl))];
   if (urlList.length === 0) return;
 
   try {
     const res = await fetch(INDEXNOW_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json; charset=utf-8" },
+      signal: AbortSignal.timeout(5000),
       body: JSON.stringify({
         host: "whosmarter.com",
         key: INDEXNOW_KEY,

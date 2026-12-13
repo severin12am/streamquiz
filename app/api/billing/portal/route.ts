@@ -7,7 +7,7 @@
 // ============================================================
 
 import { NextRequest, NextResponse } from 'next/server';
-import { getStripe, isStaleModeCustomerError } from '@/lib/stripe';
+import { getStripe, isStaleModeCustomerError, trustedSiteOrigin } from '@/lib/stripe';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import { getUserFromRequest } from '@/lib/server-auth';
 import { getWebSubscription, upsertWebSubscription } from '@/lib/web-subscriptions';
@@ -24,14 +24,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const admin = getSupabaseAdmin();
-  const user = await getUserFromRequest(req, admin);
+  const user = await getUserFromRequest(req, () => getSupabaseAdmin());
   if (!user) {
     return NextResponse.json(
       { error: 'You must be signed in.' },
       { status: 401, headers: rateLimitHeaders(rl) },
     );
   }
+  const admin = getSupabaseAdmin();
 
   try {
     const sub = await getWebSubscription(admin, user.id);
@@ -42,9 +42,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const origin =
-      process.env.NEXT_PUBLIC_SITE_URL?.trim().replace(/\/+$/, '') ||
-      new URL(req.url).origin;
+    const origin = trustedSiteOrigin(req);
 
     try {
       const portal = await getStripe().billingPortal.sessions.create({

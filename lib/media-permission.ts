@@ -6,27 +6,39 @@
 
 const MEDIA_DENIED_KEY = 'whosmarter-media-permission-denied';
 
-export function hasDeniedMediaPermission(): boolean {
+export type MediaPermissionMode = 'camera' | 'audio';
+
+function storageKey(mode: MediaPermissionMode): string {
+  return `${MEDIA_DENIED_KEY}:${mode}`;
+}
+
+export function hasDeniedMediaPermission(mode: MediaPermissionMode = 'camera'): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    return sessionStorage.getItem(MEDIA_DENIED_KEY) === '1';
+    return sessionStorage.getItem(storageKey(mode)) === '1';
   } catch {
     return false;
   }
 }
 
-export function markMediaPermissionDenied(): void {
+export function markMediaPermissionDenied(mode: MediaPermissionMode = 'camera'): void {
   if (typeof window === 'undefined') return;
   try {
-    sessionStorage.setItem(MEDIA_DENIED_KEY, '1');
+    sessionStorage.setItem(storageKey(mode), '1');
   } catch {
     // Private mode / quota — in-memory ref in useMeshWebRTC still holds.
   }
 }
 
-export function clearMediaPermissionDenied(): void {
+export function clearMediaPermissionDenied(mode?: MediaPermissionMode): void {
   if (typeof window === 'undefined') return;
   try {
+    if (mode) {
+      sessionStorage.removeItem(storageKey(mode));
+    } else {
+      sessionStorage.removeItem(storageKey('camera'));
+      sessionStorage.removeItem(storageKey('audio'));
+    }
     sessionStorage.removeItem(MEDIA_DENIED_KEY);
   } catch {
     // Ignore.

@@ -45,8 +45,12 @@ export function translate(
 /** Pick initial locale from localStorage or browser language. */
 export function detectInitialLocale(): Locale {
   if (typeof window === 'undefined') return 'en';
-  const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
-  if (saved && (LOCALES as string[]).includes(saved)) return saved as Locale;
+  try {
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved && (LOCALES as string[]).includes(saved)) return saved as Locale;
+  } catch {
+    // Restricted storage mode — fall back to browser language.
+  }
   const fromBrowser = localeFromBrowserLanguage(navigator.language);
   if (fromBrowser) return fromBrowser;
   return 'en';

@@ -37,38 +37,48 @@ export async function extractPdfSource(file: File): Promise<PdfSource> {
   const { getDocumentProxy } = await import('unpdf');
   const data = new Uint8Array(await file.arrayBuffer());
   const pdf = await getDocumentProxy(data);
-  const totalPages =
-    typeof pdf.numPages === 'number' && pdf.numPages > 0 ? pdf.numPages : 0;
-  if (totalPages === 0) {
-    throw new Error('Could not read that PDF.');
+  try {
+    const totalPages =
+      typeof pdf.numPages === 'number' && pdf.numPages > 0 ? pdf.numPages : 0;
+    if (totalPages === 0) {
+      throw new Error('Could not read that PDF.');
+    }
+
+    const usedPages = Math.min(totalPages, MAX_PDF_PAGES);
+    const pageTexts: string[] = [];
+    for (let i = 1; i <= usedPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const pageText = pageTextFromContent(content as { items: Array<{ str?: string }> });
+      if (pageText) pageTexts.push(pageText);
+    }
+
+    const merged = pageTexts.join('\n\n');
+    // Check minimum text length BEFORE appending the page-cap notice so a
+    // scanned/image-only 30+ page PDF can't pass validation via the notice text.
+    if (merged.replace(/\s+/g, ' ').trim().length < 40) {
+      throw new Error(
+        'Could not read enough text from that PDF. Try a text-based PDF (not a scanned image).',
+      );
+    }
+
+    let text = truncatePdfText(merged);
+
+    if (totalPages > usedPages) {
+      text = `${text}\n\n[Quiz uses the first ${usedPages} of ${totalPages} pages.]`;
+    }
+
+    return {
+      fileName: file.name,
+      text,
+      totalPages,
+      usedPages,
+    };
+  } finally {
+    try {
+      await (pdf as { destroy?: () => Promise<void> | void }).destroy?.();
+    } catch {
+      // Ignore cleanup errors
+    }
   }
-
-  const usedPages = Math.min(totalPages, MAX_PDF_PAGES);
-  const pageTexts: string[] = [];
-  for (let i = 1; i <= usedPages; i++) {
-    const page = await pdf.getPage(i);
-    const content = await page.getTextContent();
-    const pageText = pageTextFromContent(content as { items: Array<{ str?: string }> });
-    if (pageText) pageTexts.push(pageText);
-  }
-
-  const merged = pageTexts.join('\n\n');
-  let text = truncatePdfText(merged);
-
-  if (totalPages > usedPages) {
-    text = `${text}\n\n[Quiz uses the first ${usedPages} of ${totalPages} pages.]`;
-  }
-
-  if (text.replace(/\s+/g, ' ').trim().length < 40) {
-    throw new Error(
-      'Could not read enough text from that PDF. Try a text-based PDF (not a scanned image).',
-    );
-  }
-
-  return {
-    fileName: file.name,
-    text,
-    totalPages,
-    usedPages,
-  };
 }

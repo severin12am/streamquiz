@@ -23,27 +23,40 @@
 //   (cache: 'no-store'), so the decision is always current.
 //
 // ---- ENV VARS (Netlify → Site configuration → Environment variables) ----
-//   Our coturn (primary relay) — ALL THREE REQUIRED:
-//     TURN_URLS        = turn:62.238.37.7:3478?transport=udp,turn:62.238.37.7:3478?transport=tcp
-//     TURN_USERNAME    = whosmarter
-//     TURN_CREDENTIAL  = <password matching coturn user= line on VPS>
+//   Our coturn (primary relay):
+//     TURN_URLS        = turn:<turn-host>:3478?transport=udp,turn:<turn-host>:3478?transport=tcp
+//     Option A (recommended — ephemeral HMAC credentials via coturn `use-auth-secret`):
+//       TURN_SHARED_SECRET = <static-auth-secret from turnserver.conf>
+//     Option B (legacy static credentials):
+//       TURN_USERNAME    = <username>
+//       TURN_CREDENTIAL  = <password matching coturn user= line on VPS>
 //   Optional health-check override (else parsed from first TURN_URLS entry):
-//     TURN_HEALTHCHECK_HOST = 62.238.37.7
+//     TURN_HEALTHCHECK_HOST = <turn-host>
 //     TURN_HEALTHCHECK_PORT = 3478
 //   Metered (emergency fallback only — keep configured):
 //     METERED_DOMAIN   = <subdomain>.metered.live
 //     METERED_API_KEY  = <api key>
 // ============================================================
 
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import net from 'net';
+import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
+import {
+  buildEphemeralTurnCredentials,
+  parseHostPort,
+  resolveHealthcheckPort,
+} from '@/lib/ice-utils';
 import { insertTelemetryEvent } from '@/lib/telemetry-server';
 import { platformFromClientHeader, type RelayPool } from '@/lib/telemetry-shared';
 
 // net.connect needs the Node.js runtime (not Edge), and the relay decision
-// must never be cached.
+// must never be cached by CDN/browser.
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+const LIMIT = Number(process.env.RL_ICE_SERVERS_LIMIT) || 60;
+const WINDOW_MS = Number(process.env.RL_ICE_SERVERS_WINDOW_MS) || 60_000;
+const HEALTHCHECK_CACHE_TTL_MS = 15_000;
 
 const STUN = { urls: 'stun:stun.l.google.com:19302' };
 
@@ -51,16 +64,6 @@ const FALLBACK_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
-
-function parseHostPort(turnUrl: string): { host: string; port: number } | null {
-  const noScheme = turnUrl.replace(/^turns?:/i, '').split('?')[0];
-  const lastColon = noScheme.lastIndexOf(':');
-  if (lastColon === -1) return null;
-  const host = noScheme.slice(0, lastColon).trim();
-  const port = Number(noScheme.slice(lastColon + 1));
-  if (!host || !Number.isFinite(port)) return null;
-  return { host, port };
-}
 
 function tcpReachable(host: string, port: number, timeoutMs = 1500): Promise<boolean> {
   return new Promise((resolve) => {
@@ -77,14 +80,36 @@ function tcpReachable(host: string, port: number, timeoutMs = 1500): Promise<boo
   });
 }
 
+// Single-flight 15s health-check cache to prevent TCP probe amplification on bursts.
+let healthCache: { key: string; ok: boolean; expiresAt: number } | null = null;
+let inflightProbe: { key: string; promise: Promise<boolean> } | null = null;
+
+async function isCoturnReachable(host: string, port: number): Promise<boolean> {
+  const key = `${host}:${port}`;
+  const now = Date.now();
+  if (healthCache && healthCache.key === key && healthCache.expiresAt > now) {
+    return healthCache.ok;
+  }
+  if (inflightProbe && inflightProbe.key === key) {
+    return inflightProbe.promise;
+  }
+  const promise = tcpReachable(host, port).then((ok) => {
+    healthCache = { key, ok, expiresAt: Date.now() + HEALTHCHECK_CACHE_TTL_MS };
+    if (inflightProbe?.key === key) inflightProbe = null;
+    return ok;
+  });
+  inflightProbe = { key, promise };
+  return promise;
+}
+
 async function getMeteredIceServers(): Promise<unknown[] | null> {
-  const meteredKey = process.env.METERED_API_KEY;
-  const meteredDomain = process.env.METERED_DOMAIN;
+  const meteredKey = process.env.METERED_API_KEY?.trim();
+  const meteredDomain = process.env.METERED_DOMAIN?.trim();
   if (!meteredKey || !meteredDomain) return null;
   try {
     const res = await fetch(
-      `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${meteredKey}`,
-      { cache: 'no-store' },
+      `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
+      { cache: 'no-store', signal: AbortSignal.timeout(5_000) },
     );
     if (res.ok) {
       const iceServers = await res.json();
@@ -100,56 +125,74 @@ async function getMeteredIceServers(): Promise<unknown[] | null> {
 /** Always record Metered fallback; sample healthy coturn/stun (~15%) to limit volume. */
 function noteIcePool(req: NextRequest, relay_pool: RelayPool) {
   if (relay_pool !== 'metered' && Math.random() > 0.15) return;
-  void insertTelemetryEvent({
-    event: 'ice_config_served',
-    platform: platformFromClientHeader(req.headers.get('x-whosmarter-client')),
-    relay_provider: relay_pool,
-    meta: { relay_pool },
-  });
+  const platform = platformFromClientHeader(req.headers.get('x-whosmarter-client'));
+  after(() =>
+    insertTelemetryEvent({
+      event: 'ice_config_served',
+      platform,
+      relay_provider: relay_pool,
+      meta: { relay_pool },
+    }),
+  );
 }
 
 export async function GET(req: NextRequest) {
-  const turnUrls = process.env.TURN_URLS;
-  const turnUser = process.env.TURN_USERNAME;
-  const turnCred = process.env.TURN_CREDENTIAL;
-  const coturnConfigured = Boolean(turnUrls && turnUser && turnCred);
+  const rl = enforce(req, { name: 'ice-servers', limit: LIMIT, windowMs: WINDOW_MS });
+  if (!rl.ok) {
+    return NextResponse.json(
+      { error: 'Too many requests' },
+      { status: 429, headers: rateLimitHeaders(rl) },
+    );
+  }
+
+  const headers = { ...rateLimitHeaders(rl), 'Cache-Control': 'no-store' };
+  const turnUrls = process.env.TURN_URLS?.trim();
+  const turnSharedSecret = process.env.TURN_SHARED_SECRET?.trim();
+  const turnUser = process.env.TURN_USERNAME?.trim();
+  const turnCred = process.env.TURN_CREDENTIAL?.trim();
+  const coturnConfigured = Boolean(turnUrls && (turnSharedSecret || (turnUser && turnCred)));
 
   if (coturnConfigured) {
     const urls = turnUrls!
       .split(',')
       .map((u) => u.trim())
       .filter(Boolean);
-    const coturn = { urls, username: turnUser!, credential: turnCred! };
 
-    const probe = process.env.TURN_HEALTHCHECK_HOST
+    const creds = turnSharedSecret
+      ? buildEphemeralTurnCredentials(turnSharedSecret)
+      : { username: turnUser!, credential: turnCred! };
+    const coturn = { urls, ...creds };
+
+    const healthHost = process.env.TURN_HEALTHCHECK_HOST?.trim();
+    const probe = healthHost
       ? {
-          host: process.env.TURN_HEALTHCHECK_HOST,
-          port: Number(process.env.TURN_HEALTHCHECK_PORT ?? 3478),
+          host: healthHost,
+          port: resolveHealthcheckPort(process.env.TURN_HEALTHCHECK_PORT),
         }
       : parseHostPort(urls[0] ?? '');
 
-    const coturnUp = probe ? await tcpReachable(probe.host, probe.port) : true;
+    const coturnUp = probe ? await isCoturnReachable(probe.host, probe.port) : true;
 
     if (coturnUp) {
       noteIcePool(req, 'coturn');
-      return NextResponse.json({ iceServers: [STUN, coturn] });
+      return NextResponse.json({ iceServers: [STUN, coturn] }, { headers });
     }
 
     console.warn('[ice-servers] coturn unreachable — falling back to Metered');
     const metered = await getMeteredIceServers();
     if (metered) {
       noteIcePool(req, 'metered');
-      return NextResponse.json({ iceServers: [STUN, ...metered] });
+      return NextResponse.json({ iceServers: [STUN, ...metered] }, { headers });
     }
     noteIcePool(req, 'coturn');
-    return NextResponse.json({ iceServers: [STUN, coturn] });
+    return NextResponse.json({ iceServers: [STUN, coturn] }, { headers });
   }
 
   const metered = await getMeteredIceServers();
   if (metered) {
     noteIcePool(req, 'metered');
-    return NextResponse.json({ iceServers: [STUN, ...metered] });
+    return NextResponse.json({ iceServers: [STUN, ...metered] }, { headers });
   }
   noteIcePool(req, 'stun_only');
-  return NextResponse.json({ iceServers: FALLBACK_ICE_SERVERS });
+  return NextResponse.json({ iceServers: FALLBACK_ICE_SERVERS }, { headers });
 }

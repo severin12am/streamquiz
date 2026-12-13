@@ -12,21 +12,54 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import { getQuotaSnapshot } from '@/lib/creator-quota';
+import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
+import { isIosSecretSatisfied, isValidExternalQuotaKey } from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
+const LIMIT = Number(process.env.RL_QUOTA_LIMIT) || 30;
+const WINDOW_MS = Number(process.env.RL_QUOTA_WINDOW_MS) || 60_000;
+
 export async function GET(req: NextRequest) {
-  const quotaKey = req.headers.get('x-quota-key')?.trim();
+  const rl = enforce(req, { name: 'quota', limit: LIMIT, windowMs: WINDOW_MS });
+  if (!rl.ok) {
+    return NextResponse.json(
+      { error: 'Too many requests' },
+      { status: 429, headers: rateLimitHeaders(rl) },
+    );
+  }
+
+  if (!isIosSecretSatisfied(req)) {
+    return NextResponse.json(
+      { error: 'Unauthorized client' },
+      { status: 401, headers: rateLimitHeaders(rl) },
+    );
+  }
+
+  const quotaKey = req.headers.get('x-quota-key')?.trim() ?? '';
   if (!quotaKey) {
-    return NextResponse.json({ error: 'Missing quota key' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Missing quota key' },
+      { status: 400, headers: rateLimitHeaders(rl) },
+    );
+  }
+  // Never allow enumerating web users (`web:<uid>`) through this iOS endpoint.
+  if (!isValidExternalQuotaKey(quotaKey)) {
+    return NextResponse.json(
+      { error: 'Invalid quota key' },
+      { status: 400, headers: rateLimitHeaders(rl) },
+    );
   }
 
   try {
     const quota = await getQuotaSnapshot(getSupabaseAdmin(), quotaKey);
-    return NextResponse.json({ quota });
+    return NextResponse.json({ quota }, { headers: rateLimitHeaders(rl) });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[quota] Error:', message);
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: 'Failed to load quota' },
+      { status: 500, headers: rateLimitHeaders(rl) },
+    );
   }
 }

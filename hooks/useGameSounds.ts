@@ -22,6 +22,7 @@ function hasAnswered(p: Player, mcMode: boolean): boolean {
 
 export function useGameSounds({ game, players, me, timeLeft }: UseGameSoundsOptions): void {
   const ready = useRef(false);
+  const prevGameId = useRef<string | null>(null);
   const prevPhase = useRef<string | null>(null);
   const prevStatus = useRef<string | null>(null);
   const prevQuestionIndex = useRef<number>(-1);
@@ -36,14 +37,16 @@ export function useGameSounds({ game, players, me, timeLeft }: UseGameSoundsOpti
   useEffect(() => {
     if (!game || !me) return;
 
-    const mcMode = game.mc_mode;
+    const currentQ = game.questions?.[game.current_question_index];
+    const mcMode = game.mc_mode || Boolean(currentQ?.force_mc);
     const answeredNow: Record<string, boolean> = {};
     for (const p of players) {
       answeredNow[p.id] = hasAnswered(p, mcMode);
     }
 
-    if (!ready.current) {
+    if (!ready.current || prevGameId.current !== game.id) {
       ready.current = true;
+      prevGameId.current = game.id;
       prevPhase.current = game.phase;
       prevStatus.current = game.status;
       prevQuestionIndex.current = game.current_question_index;
@@ -52,6 +55,7 @@ export function useGameSounds({ game, players, me, timeLeft }: UseGameSoundsOpti
       prevScores.current = Object.fromEntries(players.map((p) => [p.id, p.score]));
       prevCorrect.current = me.correct;
       prevRematchVote.current = me.rematch;
+      lastTickSecond.current = null;
       return;
     }
 
@@ -72,6 +76,7 @@ export function useGameSounds({ game, players, me, timeLeft }: UseGameSoundsOpti
     prevStatus.current = game.status;
 
     // New question (after result)
+    const questionChanged = game.current_question_index !== prevQuestionIndex.current;
     if (
       game.status === 'playing' &&
       game.current_question_index > prevQuestionIndex.current &&
@@ -105,15 +110,21 @@ export function useGameSounds({ game, players, me, timeLeft }: UseGameSoundsOpti
       lastTickSecond.current = null;
     }
 
-    // Someone answered (MC pick or voice done)
-    for (const p of players) {
-      const was = prevAnswered.current[p.id] ?? false;
-      const now = answeredNow[p.id];
-      if (!was && now) {
-        if (p.id === me.id) {
-          playSound('answerSelf');
-        } else {
-          playSound('answerOther');
+    // Someone answered (MC pick or voice done) — ignore stale-row churn on
+    // round transitions or outside active answering phases.
+    const canFireAnswerSound =
+      !questionChanged &&
+      (phase === 'question' || phase === 'answering' || phase === 'checking');
+    if (canFireAnswerSound) {
+      for (const p of players) {
+        const was = prevAnswered.current[p.id] ?? false;
+        const now = answeredNow[p.id];
+        if (!was && now) {
+          if (p.id === me.id) {
+            playSound('answerSelf');
+          } else {
+            playSound('answerOther');
+          }
         }
       }
     }

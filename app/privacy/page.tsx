@@ -81,6 +81,7 @@ export default function PrivacyPage() {
               p.thirdPartyItem3,
               p.thirdPartyItem4,
               p.thirdPartyItem5,
+              p.thirdPartyItem6,
             ]}
           />
           <p>{p.thirdPartyNote}</p>

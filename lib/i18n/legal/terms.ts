@@ -75,7 +75,7 @@ const enTerms: TermsDoc = {
     {
       title: '6. Data and Privacy',
       paragraphs: [
-        'Our collection and use of information in connection with the Service is described in our Privacy Policy, if one is posted or otherwise provided. By using the Service, you understand that we may process information as described in the Privacy Policy and as reasonably necessary to provide, secure, maintain, analyze, and improve the Service.',
+        'Our collection and use of information in connection with the Service is described in our Privacy Policy. By using the Service, you understand that we may process information as described in the Privacy Policy and as reasonably necessary to provide, secure, maintain, analyze, and improve the Service.',
         'If you provide feedback, suggestions, or ideas about the Service, you grant us the right to use them without restriction or compensation to you.',
       ],
     },
@@ -215,7 +215,7 @@ const ruTerms: TermsDoc = {
     {
       title: '6. Данные и конфиденциальность',
       paragraphs: [
-        'Сбор и использование информации в связи с Сервисом описаны в нашей Политике конфиденциальности, если она размещена или иным образом предоставлена. Используя Сервис, вы понимаете, что мы можем обрабатывать информацию, как описано в Политике конфиденциальности, и в объёме, разумно необходимом для предоставления, защиты, поддержки, анализа и улучшения Сервиса.',
+        'Сбор и использование информации в связи с Сервисом описаны в нашей Политике конфиденциальности. Используя Сервис, вы понимаете, что мы можем обрабатывать информацию, как описано в Политике конфиденциальности, и в объёме, разумно необходимом для предоставления, защиты, поддержки, анализа и улучшения Сервиса.',
         'Если вы предоставляете отзывы, предложения или идеи о Сервисе, вы предоставляете нам право использовать их без ограничений и без компенсации вам.',
       ],
     },
@@ -359,7 +359,7 @@ export const terms: Record<string, TermsDoc> = {
       {
         title: '6. Datos y privacidad',
         paragraphs: [
-          'Nuestra recopilación y uso de información en relación con el Servicio se describe en nuestra Política de privacidad, si está publicada o proporcionada de otro modo. Al usar el Servicio, entiendes que podemos procesar información según se describe en la Política de privacidad y en la medida razonablemente necesaria para proporcionar, proteger, mantener, analizar y mejorar el Servicio.',
+          'Nuestra recopilación y uso de información en relación con el Servicio se describe en nuestra Política de privacidad. Al usar el Servicio, entiendes que podemos procesar información según se describe en la Política de privacidad y en la medida razonablemente necesaria para proporcionar, proteger, mantener, analizar y mejorar el Servicio.',
           'Si proporcionas comentarios, sugerencias o ideas sobre el Servicio, nos concedes el derecho de usarlos sin restricción ni compensación para ti.',
         ],
       },
@@ -499,7 +499,7 @@ export const terms: Record<string, TermsDoc> = {
       {
         title: '6. Données et confidentialité',
         paragraphs: [
-          'Notre collecte et utilisation des informations en lien avec le Service sont décrites dans notre Politique de confidentialité, si elle est publiée ou fournie. En utilisant le Service, vous comprenez que nous pouvons traiter les informations comme décrit dans la Politique de confidentialité et dans la mesure raisonnablement nécessaire pour fournir, sécuriser, maintenir, analyser et améliorer le Service.',
+          'Notre collecte et utilisation des informations en lien avec le Service sont décrites dans notre Politique de confidentialité. En utilisant le Service, vous comprenez que nous pouvons traiter les informations comme décrit dans la Politique de confidentialité et dans la mesure raisonnablement nécessaire pour fournir, sécuriser, maintenir, analyser et améliorer le Service.',
           'Si vous fournissez des commentaires, suggestions ou idées concernant le Service, vous nous accordez le droit de les utiliser sans restriction ni compensation.',
         ],
       },
@@ -639,7 +639,7 @@ export const terms: Record<string, TermsDoc> = {
       {
         title: '6. Daten und Datenschutz',
         paragraphs: [
-          'Unsere Erhebung und Nutzung von Informationen im Zusammenhang mit dem Dienst ist in unserer Datenschutzrichtlinie beschrieben, sofern diese veröffentlicht oder anderweitig bereitgestellt wird. Durch die Nutzung des Dienstes verstehen Sie, dass wir Informationen wie in der Datenschutzrichtlinie beschrieben und soweit vernünftigerweise erforderlich verarbeiten können, um den Dienst bereitzustellen, zu sichern, zu warten, zu analysieren und zu verbessern.',
+          'Unsere Erhebung und Nutzung von Informationen im Zusammenhang mit dem Dienst ist in unserer Datenschutzrichtlinie beschrieben. Durch die Nutzung des Dienstes verstehen Sie, dass wir Informationen wie in der Datenschutzrichtlinie beschrieben und soweit vernünftigerweise erforderlich verarbeiten können, um den Dienst bereitzustellen, zu sichern, zu warten, zu analysieren und zu verbessern.',
           'Wenn Sie Feedback, Vorschläge oder Ideen zum Dienst bereitstellen, gewähren Sie uns das Recht, diese ohne Einschränkung oder Vergütung zu nutzen.',
         ],
       },
@@ -779,7 +779,7 @@ export const terms: Record<string, TermsDoc> = {
       {
         title: '6. データとプライバシー',
         paragraphs: [
-          '本サービスに関連する情報の収集および利用については、掲載または提供されている場合、当社のプライバシーポリシーに記載されています。本サービスを利用することにより、お客様は、プライバシーポリシーに記載されたとおり、および本サービスの提供、保護、維持、分析、改善に合理的に必要な範囲で情報が処理されることを理解します。',
+          '本サービスに関連する情報の収集および利用については、当社のプライバシーポリシーに記載されています。本サービスを利用することにより、お客様は、プライバシーポリシーに記載されたとおり、および本サービスの提供、保護、維持、分析、改善に合理的に必要な範囲で情報が処理されることを理解します。',
           '本サービスに関するフィードバック、提案、アイデアを提供した場合、お客様はそれらを制限なく、かつ補償なしで当社が利用する権利を当社に付与します。',
         ],
       },
@@ -887,7 +887,7 @@ export const terms: Record<string, TermsDoc> = {
           'بيع أو تأجير أو إيجار أو ترخيص من الباطن أو توزيع أو إتاحة الخدمة للآخرين كمنتج مستقل أو خدمة منافسة؛',
           'محاولة الهندسة العكسية أو فك التجميع أو تفكيك أو اكتشاف الشيفرة المصدرية أو الخوارزميات الأساسية، إلا في الحد الذي يحظر فيه القانون المعمول به هذا القيد؛',
           'تجاوز أو تعطيل أو التدخل في الأمان أو حدود المعدل أو ضوابط الوصول أو القيود التقنية؛',
-          'استخدام الاستخراج الآلي أو الزحف أو الاستخراج الآلي أو طرق الجمع الجماعي ما لم نصرّح بها صراحة؛',
+          'استخدام الكشط (scraping) أو الزحف أو الاستخراج الآلي أو طرق الجمع الجماعي ما لم نصرّح بها صراحة؛',
           'استخدام الخدمة بطريقة تضر أو تعطل أو تُحمّل أو تُضعف الخدمة أو أنظمة الطرف الثالث؛',
           'استخدام الخدمة لانتهاك القانون أو حقوق الآخرين أو مضايقتهم أو نقل شيفرة ضارة أو إرسال محتوى غير قانوني أو مضلل أو مسيء أو ضار.',
         ],
@@ -896,7 +896,7 @@ export const terms: Record<string, TermsDoc> = {
         title: '3. محتوى المستخدم',
         paragraphs: [
           'قد تتيح لك الخدمة إرسال أو تحميل أو إنشاء أو تخزين أو مشاركة نصوص أو إجابات أو معلومات الملف الشخصي أو صور أو مواد أخرى («محتوى المستخدم»). تحتفظ بملكية محتوى المستخدم الخاص بك، مع مراعاة الترخيص أدناه.',
-          'تمنحنا ترخيصًا عالميًا غير حصري وخاليًا من الإتاوات لاستضافة وتخزين وإعادة إنتاج ومعالجة وعرض ونقل واستخدام محتوى المستخدم الخاص بك بالقدر اللازوم بشكل معقول لتشغيل الخدمة وصيانتها وتحسينها وحمايتها وتقديمها.',
+          'تمنحنا ترخيصًا عالميًا غير حصري وخاليًا من الإتاوات لاستضافة وتخزين وإعادة إنتاج ومعالجة وعرض ونقل واستخدام محتوى المستخدم الخاص بك بالقدر اللازم بشكل معقول لتشغيل الخدمة وصيانتها وتحسينها وحمايتها وتقديمها.',
           'تقر بأن لديك الحقوق اللازمة لتقديم محتوى المستخدم وأنه لا ينتهك هذه الشروط أو القانون المعمول به أو حقوق أي طرف ثالث.',
           'يجوز لنا إزالة محتوى المستخدم أو تقييد الوصول إليه إذا اعتقدنا بشكل معقول أنه ينتهك هذه الشروط أو يخلق مخاطر قانونية أو قد يضر بالخدمة أو المستخدمين الآخرين.',
         ],
@@ -919,7 +919,7 @@ export const terms: Record<string, TermsDoc> = {
       {
         title: '6. البيانات والخصوصية',
         paragraphs: [
-          'يُوصَف جمعنا لمعلوماتك واستخدامها فيما يتعلق بالخدمة في سياسة الخصوصية الخاصة بنا، إن وُجدت أو قُدِّمت. باستخدامك الخدمة، تفهم أننا قد نعالج المعلومات كما هو موضح في سياسة الخصوصية وبالقدر اللازوم بشكل معقول لتقديم الخدمة وتأمينها وصيانتها وتحليلها وتحسينها.',
+          'يُوصَف جمعنا لمعلوماتك واستخدامها فيما يتعلق بالخدمة في سياسة الخصوصية الخاصة بنا. باستخدامك الخدمة، تفهم أننا قد نعالج المعلومات كما هو موضح في سياسة الخصوصية وبالقدر اللازم بشكل معقول لتقديم الخدمة وتأمينها وصيانتها وتحليلها وتحسينها.',
           'إذا قدمت ملاحظات أو اقتراحات أو أفكارًا حول الخدمة، فإنك تمنحنا الحق في استخدامها دون قيود أو تعويض لك.',
         ],
       },
@@ -943,7 +943,7 @@ export const terms: Record<string, TermsDoc> = {
         paragraphs: [
           'إلى أقصى حد يسمح به القانون المعمول به، تُقدَّم الخدمة «كما هي» و«حسب التوفر». نتنصل من جميع الضمانات، صريحة أو ضمنية أو قانونية أو غير ذلك، بما في ذلك ضمانات القابلية للتسويق والملاءمة لغرض معين والملكية وعدم الانتهاك والدقة والموثوقية والتوفر والأمان أو التشغيل دون انقطاع.',
           'لا نضمن أن الخدمة ستلبي متطلباتك أو تحقق نتيجة معينة أو تكون متوافقة مع جهازك أو متصفحك أو خالية من الأخطاء أو المكونات الضارة أو أن أي عيوب ستُصحَّح.',
-          'لا يُنشئ أي بيان أو معلومات أو نصيحة، شفهية أو مكتوبة، نحصل عليها منا أو عبر الخدمة أي ضمان غير منصوص عليه صراحة في هذه الشروط.',
+          'لا يُنشئ أي بيان أو معلومات أو نصيحة، شفهية أو مكتوبة، تُحصل عليها منا أو عبر الخدمة أي ضمان غير منصوص عليه صراحة في هذه الشروط.',
           'لا تسمح بعض الولايات القضائية باستبعادات ضمان معينة. في تلك الولايات، تنطبق الاستبعادات فقط بالقدر المسموح به قانونًا.',
         ],
       },

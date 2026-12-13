@@ -15,48 +15,101 @@
 // request body is required — do not parse JSON before verifying.
 // ============================================================
 
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import type Stripe from 'stripe';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getStripe } from '@/lib/stripe';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
-import { isPaidPlan, PLANS, type PaidPlan } from '@/lib/billing-plans';
-import { upsertWebSubscription } from '@/lib/web-subscriptions';
+import { PLANS } from '@/lib/billing-plans';
+import {
+  getWebSubscription,
+  isActiveStatus,
+  isEntitledStatus,
+  periodEndIsoFromSubscription,
+  planFromStripeSubscription,
+  tierFromSubscription,
+  upsertWebSubscription,
+} from '@/lib/web-subscriptions';
 import { sendSubscriptionActivatedEmail } from '@/lib/email';
 import { insertTelemetryEvent } from '@/lib/telemetry-server';
 
 export const dynamic = 'force-dynamic';
 
-/** Plan from subscription metadata (set at checkout), with a price-amount
- * fallback in case metadata is ever missing. */
-function planFromSubscription(sub: Stripe.Subscription): PaidPlan | null {
-  const fromMeta = sub.metadata?.whosmarter_plan;
-  if (isPaidPlan(fromMeta)) return fromMeta;
-  const amount = sub.items.data[0]?.price?.unit_amount ?? null;
-  if (amount === PLANS.premium.priceCents) return 'premium';
-  if (amount === PLANS.basic.priceCents) return 'basic';
-  return null;
+// In-memory fallback dedup when `stripe_webhook_events` table isn't created yet.
+const seenEventsFallback = new Set<string>();
+const MAX_FALLBACK_EVENTS = 2_000;
+
+async function claimWebhookEvent(
+  admin: SupabaseClient,
+  eventId: string,
+): Promise<{ claimed: boolean; persistedInDb: boolean }> {
+  try {
+    const { error } = await admin
+      .from('stripe_webhook_events')
+      .insert({ event_id: eventId });
+    if (!error) return { claimed: true, persistedInDb: true };
+    if (error.code === '23505') return { claimed: false, persistedInDb: true };
+    // Missing table before v20 migration is applied → fall back to in-memory set.
+    if (error.code === '42P01' || error.code === 'PGRST205') {
+      if (seenEventsFallback.has(eventId)) return { claimed: false, persistedInDb: false };
+      if (seenEventsFallback.size >= MAX_FALLBACK_EVENTS) {
+        const first = seenEventsFallback.values().next().value;
+        if (first !== undefined) seenEventsFallback.delete(first);
+      }
+      seenEventsFallback.add(eventId);
+      return { claimed: true, persistedInDb: false };
+    }
+    throw error;
+  } catch (err) {
+    console.warn('[stripe/webhook] Idempotency table check failed, proceeding:', err);
+    if (seenEventsFallback.has(eventId)) return { claimed: false, persistedInDb: false };
+    seenEventsFallback.add(eventId);
+    return { claimed: true, persistedInDb: false };
+  }
 }
 
-/** current_period_end lives on subscription ITEMS in current Stripe API versions. */
-function periodEndIso(sub: Stripe.Subscription): string | null {
-  const unix = sub.items.data[0]?.current_period_end;
-  return typeof unix === 'number' ? new Date(unix * 1000).toISOString() : null;
+async function releaseWebhookEvent(
+  admin: SupabaseClient,
+  eventId: string,
+  persistedInDb: boolean,
+): Promise<void> {
+  seenEventsFallback.delete(eventId);
+  if (!persistedInDb) return;
+  try {
+    await admin.from('stripe_webhook_events').delete().eq('event_id', eventId);
+  } catch {
+    // Best-effort cleanup so Stripe retry can reprocess on failure.
+  }
 }
 
 function customerIdOf(sub: Stripe.Subscription): string | null {
   return typeof sub.customer === 'string' ? sub.customer : sub.customer?.id ?? null;
 }
 
+function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  const parentSub = (
+    invoice as unknown as {
+      parent?: { subscription_details?: { subscription?: string | { id?: string } | null } | null };
+      subscription?: string | { id?: string } | null;
+    }
+  ).parent?.subscription_details?.subscription;
+  const legacySub = (invoice as unknown as { subscription?: string | { id?: string } | null })
+    .subscription;
+  const raw = parentSub ?? legacySub ?? null;
+  if (typeof raw === 'string') return raw;
+  return raw?.id ?? null;
+}
+
 async function userIdForCustomer(
   admin: SupabaseClient,
   customerId: string,
 ): Promise<string | null> {
-  const { data } = await admin
+  const { data, error } = await admin
     .from('web_subscriptions')
     .select('user_id')
     .eq('stripe_customer_id', customerId)
     .maybeSingle();
+  if (error) throw error;
   return (data as { user_id: string } | null)?.user_id ?? null;
 }
 
@@ -65,16 +118,31 @@ async function applySubscription(
   admin: SupabaseClient,
   sub: Stripe.Subscription,
   userIdHint?: string | null,
-): Promise<void> {
+): Promise<boolean> {
   const customerId = customerIdOf(sub);
   let userId = sub.metadata?.whosmarter_user_id || userIdHint || null;
   if (!userId && customerId) userId = await userIdForCustomer(admin, customerId);
   if (!userId) {
     console.error('[stripe/webhook] No user for subscription', sub.id);
-    return;
+    return false;
   }
 
-  const plan = planFromSubscription(sub);
+  // Protect a newer active subscription from being overwritten by a late
+  // update/deletion of an older/test subscription on the same customer.
+  const existing = await getWebSubscription(admin, userId);
+  if (
+    existing?.stripe_subscription_id &&
+    existing.stripe_subscription_id !== sub.id &&
+    tierFromSubscription(existing) !== 'free' &&
+    !isEntitledStatus(sub.status)
+  ) {
+    console.warn(
+      `[stripe/webhook] Ignoring ${sub.status} for older sub ${sub.id}; active sub is ${existing.stripe_subscription_id}`,
+    );
+    return false;
+  }
+
+  const plan = planFromStripeSubscription(sub);
   await upsertWebSubscription(admin, {
     user_id: userId,
     stripe_customer_id: customerId,
@@ -83,8 +151,9 @@ async function applySubscription(
     // tier is computed from status + period end (lib/web-subscriptions.ts).
     tier: plan ?? 'free',
     status: sub.status,
-    current_period_end: periodEndIso(sub),
+    current_period_end: periodEndIsoFromSubscription(sub),
   });
+  return true;
 }
 
 export async function POST(req: NextRequest) {
@@ -111,6 +180,10 @@ export async function POST(req: NextRequest) {
   }
 
   const admin = getSupabaseAdmin();
+  const claim = await claimWebhookEvent(admin, event.id);
+  if (!claim.claimed) {
+    return NextResponse.json({ received: true, duplicate: true });
+  }
 
   try {
     switch (event.type) {
@@ -128,18 +201,22 @@ export async function POST(req: NextRequest) {
           session.client_reference_id ?? session.metadata?.whosmarter_user_id,
         );
 
-        // Best-effort — never let a broken email fail this webhook.
-        const email = session.customer_details?.email ?? session.customer_email;
-        if (email) {
-          const plan = planFromSubscription(sub);
-          await sendSubscriptionActivatedEmail(email, plan ? PLANS[plan].name : null);
+        // Only send activation email + telemetry if the subscription is actually
+        // active/trialing (not incomplete/unpaid awaiting 3DS/bank confirmation).
+        if (isActiveStatus(sub.status)) {
+          const email = session.customer_details?.email ?? session.customer_email;
+          const paidPlan = planFromStripeSubscription(sub);
+          if (email) {
+            await sendSubscriptionActivatedEmail(email, paidPlan ? PLANS[paidPlan].name : null);
+          }
+          after(() =>
+            insertTelemetryEvent({
+              event: 'checkout_completed',
+              platform: 'web',
+              status: paidPlan ?? 'unknown',
+            }),
+          );
         }
-        const paidPlan = planFromSubscription(sub);
-        void insertTelemetryEvent({
-          event: 'checkout_completed',
-          platform: 'web',
-          status: paidPlan ?? 'unknown',
-        });
         break;
       }
 
@@ -149,17 +226,25 @@ export async function POST(req: NextRequest) {
       }
 
       case 'customer.subscription.deleted': {
-        await applySubscription(admin, event.data.object);
-        void insertTelemetryEvent({
-          event: 'billing_canceled',
-          platform: 'web',
-          status: 'canceled',
-        });
+        const applied = await applySubscription(admin, event.data.object);
+        if (applied) {
+          after(() =>
+            insertTelemetryEvent({
+              event: 'billing_canceled',
+              platform: 'web',
+              status: 'canceled',
+            }),
+          );
+        }
         break;
       }
 
       case 'invoice.payment_failed': {
         const invoice = event.data.object;
+        // Initial checkout failure (`subscription_create`) must NEVER flip an
+        // unpaid/incomplete row into `past_due` (which grants a paid grace tier).
+        if (invoice.billing_reason === 'subscription_create') break;
+
         const customerId =
           typeof invoice.customer === 'string'
             ? invoice.customer
@@ -167,18 +252,23 @@ export async function POST(req: NextRequest) {
         if (!customerId) break;
         const userId = await userIdForCustomer(admin, customerId);
         if (!userId) break;
-        // Don't drop the tier here — 'past_due' keeps a grace period until
-        // current_period_end; subscription.updated/deleted settles it.
-        const { error } = await admin
+
+        const subId = invoiceSubscriptionId(invoice);
+        let q = admin
           .from('web_subscriptions')
           .update({ status: 'past_due', updated_at: new Date().toISOString() })
-          .eq('user_id', userId);
+          .eq('user_id', userId)
+          .in('status', ['active', 'trialing']);
+        if (subId) q = q.eq('stripe_subscription_id', subId);
+        const { error } = await q;
         if (error) throw error;
-        void insertTelemetryEvent({
-          event: 'billing_failed',
-          platform: 'web',
-          status: 'past_due',
-        });
+        after(() =>
+          insertTelemetryEvent({
+            event: 'billing_failed',
+            platform: 'web',
+            status: 'past_due',
+          }),
+        );
         break;
       }
 
@@ -187,6 +277,7 @@ export async function POST(req: NextRequest) {
         break;
     }
   } catch (err) {
+    await releaseWebhookEvent(admin, event.id, claim.persistedInDb);
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error(`[stripe/webhook] Failed to handle ${event.type}:`, message);
     // Non-2xx → Stripe retries with backoff, which is what we want here.

@@ -53,17 +53,16 @@ export const supabase = createClient<any>(
 // -------------------------------------------------------
 // SERVER CLOCK SYNC
 // All game pacing is driven by `phase_deadline` timestamps. Those are
-// written by ONE client and compared by BOTH clients. If the two
-// devices' clocks disagree (very common — phones/laptops drift by
-// seconds), one client sees deadlines as already-expired and races
-// through the questions while the other lags far behind.
+// written by ONE client and compared by ALL clients. If devices' clocks
+// disagree, one client sees deadlines as already-expired or rejects valid
+// answers outside the round window.
 //
-// To avoid this we sync to the DATABASE server's clock (read from the
-// HTTP `Date` response header) and express ALL "now" comparisons in
-// server time. Accuracy is ~1s (header resolution) — plenty to kill the
-// multi-second skew that breaks pacing.
+// We sync against our own same-origin GET /api/time (millisecond precision,
+// no CORS header stripping, no Supabase auth warnings). Taking the lowest-RTT
+// sample over 2 probes yields sub-50ms accuracy.
 // -------------------------------------------------------
 let serverOffsetMs = 0;
+let hasClockSynced = false;
 
 /** Current time in SERVER milliseconds (local clock + measured offset). */
 export function serverNow(): number {
@@ -72,26 +71,44 @@ export function serverNow(): number {
 
 /** Measure the offset between this device's clock and the server's. */
 export async function syncServerClock(): Promise<void> {
-  if (isMisconfigured) return;
+  if (typeof window === 'undefined') return;
   try {
-    const t0 = Date.now();
-    // HEAD a real table (not the `/rest/v1/` spec root). New-style
-    // `sb_publishable_*` keys are not authorized on the spec root, which made
-    // the clock sync spam a harmless-but-ugly 401 in the console. A tiny HEAD
-    // on `games` is authorized, returns the same `Date` header, and 200s.
-    const res = await fetch(`${supabaseUrl}/rest/v1/games?select=id&limit=1`, {
-      method: 'HEAD',
-      headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}` },
-    });
-    const t1 = Date.now();
-    const dateHeader = res.headers.get('date');
-    if (!dateHeader) return;
-    const serverMs = new Date(dateHeader).getTime();
-    if (Number.isNaN(serverMs)) return;
-    // Assume the server stamped the response ~halfway through the round-trip.
-    serverOffsetMs = serverMs - (t0 + (t1 - t0) / 2);
+    const probes = hasClockSynced ? 1 : 2;
+    let bestRtt = Number.POSITIVE_INFINITY;
+    let bestOffset: number | null = null;
+
+    for (let i = 0; i < probes; i++) {
+      const t0 = Date.now();
+      const res = await fetch('/api/time', {
+        method: 'GET',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(4_000),
+      });
+      const t1 = Date.now();
+      if (!res.ok) continue;
+      const body = (await res.json().catch(() => null)) as { now?: unknown } | null;
+      if (!body || typeof body.now !== 'number' || !Number.isFinite(body.now)) continue;
+      const rtt = Math.max(0, t1 - t0);
+      const offset = body.now - (t0 + rtt / 2);
+      if (rtt < bestRtt) {
+        bestRtt = rtt;
+        bestOffset = offset;
+      }
+    }
+
+    if (bestOffset === null) return;
+    if (!hasClockSynced) {
+      serverOffsetMs = bestOffset;
+      hasClockSynced = true;
+    } else {
+      // Smooth periodic resyncs so minor jitter never jumps a live timer backwards.
+      const delta = bestOffset - serverOffsetMs;
+      if (Math.abs(delta) > 250) {
+        serverOffsetMs += Math.round(delta * 0.5);
+      }
+    }
   } catch {
-    // Network blocked → fall back to the local clock (offset stays 0).
+    // Network blocked → keep existing offset (0 on initial load).
   }
 }
 
@@ -149,21 +166,40 @@ export async function updateGame(gameId: string, patch: Partial<Game>) {
 // effect; the slower client's update matches zero rows and returns
 // false. No double-scoring, no race conditions, no host dependency.
 // -------------------------------------------------------
+export interface PhaseGuardOptions {
+  expectedQuestionIndex?: number;
+  expectedDeadline?: string | null;
+}
+
 export async function updateGameIfPhase(
   gameId: string,
   expectedPhase: string,
-  patch: Partial<Game>
+  patch: Partial<Game>,
+  guards?: PhaseGuardOptions,
 ): Promise<boolean> {
-  const { data, error } = await supabase
+  let q = supabase
     .from('games')
     .update(patch)
     .eq('id', gameId)
-    .eq('phase', expectedPhase)
-    .select('id');
+    .eq('phase', expectedPhase);
+
+  if (typeof guards?.expectedQuestionIndex === 'number') {
+    q = q.eq('current_question_index', guards.expectedQuestionIndex);
+  }
+  if (guards && 'expectedDeadline' in guards) {
+    if (guards.expectedDeadline === null) q = q.is('phase_deadline', null);
+    else if (typeof guards.expectedDeadline === 'string') {
+      q = q.eq('phase_deadline', guards.expectedDeadline);
+    }
+  }
+
+  const { data, error } = await q.select('id');
 
   if (error) {
     console.error('[WhoSmarter] updateGameIfPhase error:', error.message);
-    return false;
+    // Throw on real DB/network failures so callers know to retry (returning
+    // false strictly means another client won the compare-and-swap).
+    throw error;
   }
   // data is the array of rows that matched + were updated
   return Array.isArray(data) && data.length > 0;
@@ -222,13 +258,56 @@ export async function updateGameGuarded(
   return Array.isArray(data) && data.length > 0;
 }
 
+// Explicit columns so client reads never pull legacy `source_text` over the wire.
+const GAME_SELECT_COLUMNS = [
+  'id',
+  'created_at',
+  'topic',
+  'difficulty',
+  'num_questions',
+  'mc_mode',
+  'game_mode',
+  'answer_seconds',
+  'cameras_enabled',
+  'is_public',
+  'questions',
+  'status',
+  'current_question_index',
+  'phase',
+  'phase_deadline',
+  'buzz_player',
+  'buzz_time',
+  'host_score',
+  'player_score',
+  'current_transcript',
+  'host_transcript',
+  'player_transcript',
+  'host_correct',
+  'player_correct',
+  'host_done',
+  'player_done',
+  'mc_answer_index',
+  'host_mc_index',
+  'player_mc_index',
+  'answer_correct',
+  'is_steal',
+  'first_answerer',
+  'streak_host',
+  'streak_player',
+  'last_points',
+  'last_scorer',
+  'rematch_host',
+  'rematch_player',
+  'host_user_id',
+].join(',');
+
 // -------------------------------------------------------
 // Helper: fetch a single game by ID
 // -------------------------------------------------------
 export async function fetchGame(gameId: string): Promise<Game | null> {
   const { data, error } = await supabase
     .from('games')
-    .select('*')
+    .select(GAME_SELECT_COLUMNS)
     .eq('id', gameId)
     .single();
 
@@ -236,12 +315,7 @@ export async function fetchGame(gameId: string): Promise<Game | null> {
     console.error('[WhoSmarter] fetchGame error:', error.message);
     return null;
   }
-  // Drop PDF source text from the client row (large; rematch loads it
-  // server-side via /api/generate-questions + game_id).
-  if (data && typeof data === 'object' && 'source_text' in data) {
-    delete (data as { source_text?: unknown }).source_text;
-  }
-  return data as Game;
+  return data as unknown as Game;
 }
 
 // ============================================================
@@ -277,8 +351,10 @@ export function subscribeToPlayers(
 
 // -------------------------------------------------------
 // Fetch all players in a game, ordered by seat.
+// Returns null on network/DB error so callers NEVER confuse a transient outage
+// with an empty room (which previously wiped state and scored 0 points).
 // -------------------------------------------------------
-export async function fetchPlayers(gameId: string): Promise<Player[]> {
+export async function fetchPlayers(gameId: string): Promise<Player[] | null> {
   const { data, error } = await supabase
     .from('players')
     .select('*')
@@ -287,37 +363,79 @@ export async function fetchPlayers(gameId: string): Promise<Player[]> {
 
   if (error) {
     console.error('[WhoSmarter] fetchPlayers error:', error.message);
-    return [];
+    return null;
   }
   return (data ?? []) as Player[];
 }
 
+export interface PlayerUpdateGuards {
+  onlyIfMcNull?: boolean;
+  onlyIfNotDone?: boolean;
+  /** Optional round-start ISO threshold: when paired with onlyIfMcNull /
+   *  onlyIfNotDone, also allows overwriting a stale pre-reset row whose
+   *  answered_at is null or strictly before this timestamp. */
+  roundStartIso?: string;
+}
+
 // -------------------------------------------------------
-// Update a single player row (partial). Each client only ever calls
-// this for ITS OWN row during a round, so there's no contention.
+// Update a single player row (partial), with optional atomic CAS guards for
+// Hardcore mode so double-taps cannot overwrite a locked pick or voice submit.
+// Returns true if a row matched and was updated.
 // -------------------------------------------------------
-export async function updatePlayer(playerId: string, patch: Partial<Player>) {
-  const { error } = await supabase
-    .from('players')
-    .update(patch)
-    .eq('id', playerId);
+export async function updatePlayer(
+  playerId: string,
+  patch: Partial<Player>,
+  guards?: PlayerUpdateGuards,
+): Promise<boolean> {
+  let q = supabase.from('players').update(patch).eq('id', playerId);
+  if (guards?.onlyIfMcNull) {
+    if (guards.roundStartIso) {
+      q = q.or(`mc_index.is.null,answered_at.is.null,answered_at.lt.${guards.roundStartIso}`);
+    } else {
+      q = q.is('mc_index', null);
+    }
+  }
+  if (guards?.onlyIfNotDone) {
+    if (guards.roundStartIso) {
+      q = q.or(`done.eq.false,answered_at.is.null,answered_at.lt.${guards.roundStartIso}`);
+    } else {
+      q = q.eq('done', false);
+    }
+  }
+
+  const { data, error } = await q.select('id');
 
   if (error) {
     console.error('[WhoSmarter] updatePlayer error:', error.message);
     throw error;
   }
+  return Array.isArray(data) && data.length > 0;
 }
 
 // -------------------------------------------------------
 // Reset every player's PER-ROUND state (called by the one client that
-// wins the "advance to next question" guard).
+// wins the "advance to next question" guard). Retries once on transient error.
+// When `onlyBeforeIso` is given, rows already answered at/after that timestamp
+// are preserved so a lagging reset never clobbers a fast Round N+1 answer.
 // -------------------------------------------------------
-export async function resetPlayersForRound(gameId: string) {
-  const { error } = await supabase
-    .from('players')
-    .update({ mc_index: null, transcript: '', correct: null, done: false, answered_at: null })
-    .eq('game_id', gameId);
-  if (error) console.error('[WhoSmarter] resetPlayersForRound error:', error.message);
+export async function resetPlayersForRound(gameId: string, onlyBeforeIso?: string) {
+  const payload = { mc_index: null, transcript: '', correct: null, done: false, answered_at: null };
+  const build = () => {
+    let q = supabase.from('players').update(payload).eq('game_id', gameId);
+    if (onlyBeforeIso) {
+      q = q.or(`answered_at.is.null,answered_at.lt.${onlyBeforeIso}`);
+    }
+    return q;
+  };
+  const { error } = await build();
+  if (error) {
+    console.error('[WhoSmarter] resetPlayersForRound error (retrying):', error.message);
+    const retry = await build();
+    if (retry.error) {
+      console.error('[WhoSmarter] resetPlayersForRound retry failed:', retry.error.message);
+      throw retry.error;
+    }
+  }
 }
 
 // -------------------------------------------------------
@@ -336,7 +454,10 @@ export async function resetPlayersForMatch(gameId: string) {
       rematch: false,
     })
     .eq('game_id', gameId);
-  if (error) console.error('[WhoSmarter] resetPlayersForMatch error:', error.message);
+  if (error) {
+    console.error('[WhoSmarter] resetPlayersForMatch error:', error.message);
+    throw error;
+  }
 }
 
 // -------------------------------------------------------
@@ -379,6 +500,7 @@ export async function joinGame(
   // Claim a fresh seat (retry on a slot collision).
   for (let attempt = 0; attempt < MAX_PLAYERS + 2; attempt++) {
     const players = await fetchPlayers(gameId);
+    if (players === null) return { ok: false, reason: 'error' };
     const taken = new Set(players.map((p) => p.slot));
 
     let slot = -1;
@@ -429,7 +551,12 @@ export async function joinGame(
       .eq('client_id', clientId)
       .maybeSingle();
     if (mine) return { ok: true, player: mine as Player };
-    // else: slot was taken → loop and pick the next free one
+
+    // Only retry on unique-constraint slot collision (23505); otherwise surface error.
+    if (error && error.code !== '23505') {
+      console.error('[WhoSmarter] joinGame insert error:', error.message);
+      return { ok: false, reason: 'error' };
+    }
   }
 
   return { ok: false, reason: 'full' };

@@ -28,7 +28,7 @@ interface AuthContextValue {
   /** True until the initial session check resolves (avoids UI flicker). */
   loading: boolean;
   /** Begin the Google OAuth redirect flow. */
-  signInWithGoogle: () => Promise<void>;
+  signInWithGoogle: (returnPath?: string) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
@@ -36,22 +36,24 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!isMisconfigured);
 
   useEffect(() => {
     // Without Supabase env vars there's nothing to authenticate against.
-    if (isMisconfigured) {
-      setLoading(false);
-      return;
-    }
+    if (isMisconfigured) return;
 
     let active = true;
 
-    supabase.auth.getSession().then(({ data }) => {
-      if (!active) return;
-      setSession(data.session);
-      setLoading(false);
-    });
+    supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        setSession(data.session);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (active) setLoading(false);
+      });
 
     // Fires on sign-in, sign-out, token refresh, and after the OAuth
     // redirect completes (detectSessionInUrl).
@@ -66,9 +68,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const signInWithGoogle = useCallback(async () => {
-    const redirectTo =
-      typeof window !== 'undefined' ? window.location.origin : undefined;
+  const signInWithGoogle = useCallback(async (returnPath?: string) => {
+    let redirectTo: string | undefined;
+    if (typeof window !== 'undefined') {
+      if (returnPath && returnPath.startsWith('/') && !returnPath.startsWith('//')) {
+        redirectTo = `${window.location.origin}${returnPath}`;
+      } else {
+        redirectTo = window.location.origin;
+      }
+    }
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: { redirectTo },
