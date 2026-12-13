@@ -44,8 +44,10 @@ export default function UsageFunnel({
       <ol className={styles.steps}>
         {funnel.steps.map((step, i) => {
           const prev = i > 0 ? funnel.steps[i - 1] : null;
+          const grew = prev ? step.counts.total > prev.counts.total : false;
           const lost = prev ? Math.max(0, prev.counts.total - step.counts.total) : 0;
-          const lostPct = prev && prev.counts.total > 0 ? Math.round((lost / prev.counts.total) * 100) : null;
+          const lostPct =
+            prev && !grew && prev.counts.total > 0 ? Math.round((lost / prev.counts.total) * 100) : null;
           return (
             <li key={step.id}>
               {prev ? (
@@ -116,31 +118,31 @@ export default function UsageFunnel({
           <VideoRow
             label="Quota blocked"
             value={pay.quotaExceeded.total}
-            total={Math.max(1, pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
+            total={Math.max(pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
             tone="warn"
           />
           <VideoRow
             label="Opened Stripe"
             value={pay.checkoutStarted}
-            total={Math.max(1, pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
+            total={Math.max(pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
             tone="ok"
           />
           <VideoRow
             label="Paid"
             value={pay.checkoutCompleted}
-            total={Math.max(1, pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
+            total={Math.max(pay.quotaExceeded.total, pay.checkoutStarted, pay.checkoutCompleted)}
             tone="ok"
           />
           <VideoRow
             label="Card failed"
             value={pay.billingFailed}
-            total={Math.max(1, pay.checkoutStarted, pay.billingFailed)}
+            total={Math.max(pay.checkoutStarted, pay.billingFailed)}
             tone="bad"
           />
           <VideoRow
             label="Canceled"
             value={pay.billingCanceled}
-            total={Math.max(1, pay.checkoutCompleted, pay.billingCanceled)}
+            total={Math.max(pay.checkoutCompleted, pay.billingCanceled)}
             tone="warn"
           />
         </div>
@@ -221,7 +223,8 @@ function emptyHint(id: string): string {
 }
 
 function FunnelCard({ step, barMax }: { step: FunnelStep; barMax: number }) {
-  const width = `${Math.max(8, (step.counts.total / barMax) * 100)}%`;
+  const hasData = step.counts.total > 0;
+  const width = hasData ? `${Math.max(8, (step.counts.total / barMax) * 100)}%` : '0%';
   return (
     <article className={styles.card}>
       <div className={styles.cardTop}>
@@ -230,13 +233,19 @@ function FunnelCard({ step, barMax }: { step: FunnelStep; barMax: number }) {
       </div>
       <p className={styles.blurb}>{step.blurb}</p>
       <div className={styles.barTrack} aria-hidden>
-        <div className={styles.bar} style={{ width }}>
-          <span className={styles.segWeb} style={{ flex: Math.max(step.counts.web, 0.0001) }} />
-          <span className={styles.segIos} style={{ flex: Math.max(step.counts.ios, 0.0001) }} />
-          {step.counts.unknown > 0 ? (
-            <span className={styles.segUnk} style={{ flex: step.counts.unknown }} />
-          ) : null}
-        </div>
+        {hasData ? (
+          <div className={styles.bar} style={{ width }}>
+            {step.counts.web > 0 ? (
+              <span className={styles.segWeb} style={{ flex: step.counts.web }} />
+            ) : null}
+            {step.counts.ios > 0 ? (
+              <span className={styles.segIos} style={{ flex: step.counts.ios }} />
+            ) : null}
+            {step.counts.unknown > 0 ? (
+              <span className={styles.segUnk} style={{ flex: step.counts.unknown }} />
+            ) : null}
+          </div>
+        ) : null}
       </div>
       <ul className={styles.meta}>
         <li>

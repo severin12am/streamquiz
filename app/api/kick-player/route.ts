@@ -7,6 +7,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
+import { inspectBearerAuth } from '@/lib/server-auth';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { isUuid } from '@/lib/telemetry-shared';
 
@@ -24,12 +25,16 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: Record<string, unknown>;
+  let rawBody: unknown;
   try {
-    body = (await req.json()) as Record<string, unknown>;
+    rawBody = await req.json();
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
   }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
+  }
+  const body = rawBody as Record<string, unknown>;
 
   const gameId = typeof body.gameId === 'string' ? body.gameId : '';
   const targetPlayerId = typeof body.targetPlayerId === 'string' ? body.targetPlayerId : '';
@@ -38,8 +43,8 @@ export async function POST(req: NextRequest) {
   if (!isUuid(gameId) || !isUuid(targetPlayerId)) {
     return NextResponse.json({ error: 'Invalid ids' }, { status: 400, headers: rateLimitHeaders(rl) });
   }
-  if (!hostClientId || hostClientId.length > 80) {
-    return NextResponse.json({ error: 'hostClientId required' }, { status: 400, headers: rateLimitHeaders(rl) });
+  if (hostClientId.length > 80) {
+    return NextResponse.json({ error: 'Invalid hostClientId' }, { status: 400, headers: rateLimitHeaders(rl) });
   }
 
   try {
@@ -55,29 +60,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Game not found' }, { status: 404, headers: rateLimitHeaders(rl) });
     }
 
-    // Authorize host: client_id matches host seat, and/or Bearer matches host_user_id.
+    // Scope host lookup strictly to slot 0 so an attacker inserting a bogus
+    // second `role='host'` row on slot 1..5 cannot break `.maybeSingle()`.
     const { data: hostRow } = await admin
       .from('players')
       .select('id, client_id, role')
       .eq('game_id', gameId)
       .eq('role', 'host')
+      .eq('slot', 0)
       .maybeSingle();
 
-    let authorized = Boolean(
-      hostRow &&
-        (hostRow as { client_id: string }).client_id === hostClientId &&
-        (hostRow as { role: string }).role === 'host',
-    );
+    const hostUserId = (game as { host_user_id?: string | null }).host_user_id ?? null;
+    const auth = await inspectBearerAuth(req, admin);
 
-    const authHeader = req.headers.get('authorization') ?? '';
-    const token = authHeader.toLowerCase().startsWith('bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-    if (!authorized && token) {
-      const { data: userData } = await admin.auth.getUser(token);
-      const uid = userData?.user?.id;
-      const hostUserId = (game as { host_user_id?: string | null }).host_user_id;
-      if (uid && hostUserId && uid === hostUserId) authorized = true;
+    let authorized = false;
+    if (hostUserId) {
+      // Web-created game: MUST present a verified Supabase JWT matching
+      // `games.host_user_id`. Never trust `hostClientId` alone because every
+      // guest in the room receives the host's `client_id` via `players`.
+      authorized = auth.status === 'valid' && auth.user.id === hostUserId;
+    } else {
+      // Anonymous / iOS game (no host_user_id): preserve iOS app compatibility.
+      authorized = Boolean(
+        hostClientId &&
+          hostRow &&
+          (hostRow as { client_id: string }).client_id === hostClientId &&
+          (hostRow as { role: string }).role === 'host',
+      );
     }
 
     if (!authorized) {

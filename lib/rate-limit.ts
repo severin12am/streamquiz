@@ -25,15 +25,23 @@ interface Bucket {
 }
 
 const buckets = new Map<string, Bucket>();
+const MAX_BUCKETS = 10_000;
 
 // Periodically drop expired buckets so the map can't grow unbounded.
-// (Runs at most once per minute, lazily, on access.)
+// (Runs at most once per minute, lazily, on access — or immediately if
+//  the map approaches MAX_BUCKETS under spoofed/distributed bursts.)
 let lastSweep = 0;
-function sweep(now: number) {
-  if (now - lastSweep < 60_000) return;
+function sweep(now: number, force = false) {
+  if (!force && now - lastSweep < 60_000) return;
   lastSweep = now;
   for (const [key, b] of buckets) {
     if (b.resetAt <= now) buckets.delete(key);
+  }
+  // Hard cap: evict oldest entries (Map preserves insertion order)
+  while (buckets.size >= MAX_BUCKETS) {
+    const oldest = buckets.keys().next().value;
+    if (oldest === undefined) break;
+    buckets.delete(oldest);
   }
 }
 
@@ -53,7 +61,7 @@ export interface RateLimitResult {
  */
 export function hit(key: string, limit: number, windowMs: number): RateLimitResult {
   const now = Date.now();
-  sweep(now);
+  sweep(now, buckets.size >= MAX_BUCKETS);
 
   let b = buckets.get(key);
   if (!b || b.resetAt <= now) {
@@ -73,23 +81,30 @@ export function hit(key: string, limit: number, windowMs: number): RateLimitResu
 }
 
 /**
- * Best-effort client IP. Honors common proxy headers; Netlify sets
- * `x-nf-client-connection-ip`, most CDNs set `x-forwarded-for`.
- * Falls back to a constant so the limiter still groups unknown clients.
+ * Best-effort client IP. Prefer edge-overwritten platform headers
+ * (`x-nf-client-connection-ip` on Netlify, `cf-connecting-ip` on Cloudflare,
+ * `x-real-ip`) BEFORE `x-forwarded-for`, which clients can spoof at index 0.
+ * When falling back to `x-forwarded-for`, take the rightmost entry added by
+ * the trusted reverse proxy.
  */
 export function clientIp(req: NextRequest): string {
   const h = req.headers;
+  const trusted =
+    h.get('x-nf-client-connection-ip')?.trim() ||
+    h.get('cf-connecting-ip')?.trim() ||
+    h.get('x-real-ip')?.trim();
+  if (trusted) return trusted;
+
   const xff = h.get('x-forwarded-for');
   if (xff) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
+    const parts = xff
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost;
   }
-  return (
-    h.get('x-nf-client-connection-ip') ||
-    h.get('x-real-ip') ||
-    h.get('cf-connecting-ip') ||
-    'unknown'
-  );
+  return 'unknown';
 }
 
 export interface RateLimitConfig {

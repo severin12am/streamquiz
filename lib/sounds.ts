@@ -24,15 +24,46 @@ export type SoundId =
 const MUTE_KEY = 'whosmarter-sounds-muted';
 
 let sharedCtx: AudioContext | null = null;
+let unlockListenersAttached = false;
+let memoryMuted = false;
+const muteListeners = new Set<() => void>();
+
+function attachAudioUnlockListeners(): void {
+  if (typeof window === 'undefined' || unlockListenersAttached) return;
+  unlockListenersAttached = true;
+  const unlock = () => {
+    if (sharedCtx && sharedCtx.state === 'suspended') {
+      sharedCtx.resume().catch(() => {});
+    }
+    if (!sharedCtx || sharedCtx.state === 'running') {
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+      unlockListenersAttached = false;
+    }
+  };
+  window.addEventListener('pointerdown', unlock, { passive: true, capture: true });
+  window.addEventListener('keydown', unlock, { passive: true, capture: true });
+}
+
+export function subscribeSoundsMuted(onChange: () => void): () => void {
+  muteListeners.add(onChange);
+  return () => {
+    muteListeners.delete(onChange);
+  };
+}
 
 function getCtx(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  if (sharedCtx && sharedCtx.state !== 'closed') return sharedCtx;
+  if (sharedCtx && sharedCtx.state !== 'closed') {
+    if (sharedCtx.state === 'suspended') attachAudioUnlockListeners();
+    return sharedCtx;
+  }
   try {
     const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     sharedCtx = new Ctx();
+    if (sharedCtx.state === 'suspended') attachAudioUnlockListeners();
     return sharedCtx;
   } catch {
     return null;
@@ -41,12 +72,32 @@ function getCtx(): AudioContext | null {
 
 export function isSoundsMuted(): boolean {
   if (typeof window === 'undefined') return false;
-  return localStorage.getItem(MUTE_KEY) === '1';
+  try {
+    const raw = localStorage.getItem(MUTE_KEY);
+    if (raw === '1') {
+      memoryMuted = true;
+      return true;
+    }
+    if (raw === '0') {
+      memoryMuted = false;
+      return false;
+    }
+    return memoryMuted;
+  } catch {
+    return memoryMuted;
+  }
 }
 
 export function setSoundsMuted(muted: boolean): void {
-  if (typeof window === 'undefined') return;
-  localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+  memoryMuted = muted;
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+    } catch {
+      // Restricted storage mode — keep in memory only.
+    }
+  }
+  muteListeners.forEach((fn) => fn());
 }
 
 function resume(ctx: AudioContext): void {
@@ -87,7 +138,10 @@ function loadMeowBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
       meowBuffer = buf;
       return buf;
     })
-    .catch(() => null);
+    .catch(() => {
+      meowLoadPromise = null;
+      return null;
+    });
   return meowLoadPromise;
 }
 
@@ -115,7 +169,9 @@ function meow(ctx: AudioContext, start: number, volume: number): void {
     return;
   }
   void loadMeowBuffer(ctx).then((buf) => {
-    if (buf) playSample(ctx, buf, ctx.currentTime, level, 1.5);
+    if (buf && ctx.state === 'running' && !isSoundsMuted()) {
+      playSample(ctx, buf, ctx.currentTime, level, 1.5);
+    }
   });
 }
 
@@ -123,7 +179,14 @@ export function playSound(id: SoundId): void {
   if (isSoundsMuted()) return;
   const ctx = getCtx();
   if (!ctx) return;
-  resume(ctx);
+  if (ctx.state === 'suspended') {
+    // Request resume on user gesture, but do NOT schedule tones at t=0 while
+    // suspended — otherwise every missed sound piles up and blasts together
+    // the moment the user clicks.
+    resume(ctx);
+    return;
+  }
+  if (ctx.state !== 'running') return;
 
   const t = ctx.currentTime;
   const v = 0.11;

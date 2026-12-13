@@ -52,14 +52,38 @@ const SPEAKING_THRESHOLD = 0.06;
 // ONE context instead of opening its own. Each tile still gets its own
 // source + analyser node off this shared context.
 let sharedCtx: AudioContext | null = null;
+let resumeListenersAttached = false;
+
+function ensureAudioContextUnlock(): void {
+  if (typeof window === 'undefined' || resumeListenersAttached) return;
+  if (!sharedCtx || sharedCtx.state !== 'suspended') return;
+  resumeListenersAttached = true;
+  const unlock = () => {
+    if (sharedCtx && sharedCtx.state === 'suspended') {
+      sharedCtx.resume().catch(() => {});
+    }
+    if (!sharedCtx || sharedCtx.state === 'running') {
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+      resumeListenersAttached = false;
+    }
+  };
+  window.addEventListener('pointerdown', unlock, { passive: true, capture: true });
+  window.addEventListener('keydown', unlock, { passive: true, capture: true });
+}
+
 function getSharedAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  if (sharedCtx && sharedCtx.state !== 'closed') return sharedCtx;
+  if (sharedCtx && sharedCtx.state !== 'closed') {
+    if (sharedCtx.state === 'suspended') ensureAudioContextUnlock();
+    return sharedCtx;
+  }
   try {
     const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     sharedCtx = new Ctx();
+    if (sharedCtx.state === 'suspended') ensureAudioContextUnlock();
     return sharedCtx;
   } catch {
     return null;
@@ -73,26 +97,56 @@ export function useStreamStatus(stream: MediaStream | null): StreamStatus {
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
     let analyser: AnalyserNode | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let data: Uint8Array<ArrayBuffer> | null = null;
+    let boundAudioTrackId: string | null = null;
 
-    // Build an analyser if (and only if) there's an audio track to measure.
-    const audioTrack = stream?.getAudioTracks()[0] ?? null;
-    const audioCtx = audioTrack ? getSharedAudioContext() : null;
-    if (stream && audioTrack && audioCtx) {
+    const teardownAudio = () => {
+      try { source?.disconnect(); } catch { /* noop */ }
+      try { analyser?.disconnect(); } catch { /* noop */ }
+      source = null;
+      analyser = null;
+      data = null;
+      boundAudioTrackId = null;
+      levelRef.current = 0;
+    };
+
+    const bindAudio = () => {
+      const aTrack = stream?.getAudioTracks()[0] ?? null;
+      if (!stream || !aTrack) {
+        if (source || analyser || boundAudioTrackId) teardownAudio();
+        return;
+      }
+      if (boundAudioTrackId === aTrack.id && analyser) return;
+      teardownAudio();
+      const audioCtx = getSharedAudioContext();
+      if (!audioCtx) return;
       try {
-        audioCtx.resume?.().catch(() => {});
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+          ensureAudioContextUnlock();
+        }
         source = audioCtx.createMediaStreamSource(stream);
         analyser = audioCtx.createAnalyser();
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.6;
         source.connect(analyser); // NOT connected to destination → silent
         data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+        boundAudioTrackId = aTrack.id;
       } catch {
-        analyser = null;
+        teardownAudio();
       }
-    }
+    };
+
+    bindAudio();
+
+    const onTracksChanged = () => {
+      if (cancelled) return;
+      bindAudio();
+      tick();
+    };
 
     const measure = () => {
       let level = 0;
@@ -107,6 +161,7 @@ export function useStreamStatus(stream: MediaStream | null): StreamStatus {
         // Smooth so the meter doesn't flicker.
         level = Math.max(rms, levelRef.current * 0.8);
       }
+      if (level < 0.005) level = 0;
       levelRef.current = level;
       return level;
     };
@@ -114,35 +169,64 @@ export function useStreamStatus(stream: MediaStream | null): StreamStatus {
     const tick = () => {
       if (cancelled) return;
       if (!stream) {
+        levelRef.current = 0;
         // Stable constant reference → React skips the re-render.
         setStatus(SILENT);
         return;
       }
       const aTrack = stream.getAudioTracks()[0] ?? null;
       const vTrack = stream.getVideoTracks()[0] ?? null;
-      const level = measure();
+      if ((aTrack?.id ?? null) !== boundAudioTrackId) {
+        bindAudio();
+      }
+      const rawLevel = aTrack && aTrack.enabled && !aTrack.muted ? measure() : (levelRef.current = 0);
+      // Quantize so silent/steady tiles never trigger pointless React re-renders.
+      const quantizedLevel = rawLevel < 0.01 ? 0 : Math.round(rawLevel * 50) / 50;
 
-      setStatus({
+      const next: StreamStatus = {
         hasAudio: !!aTrack,
         audioEnabled: !!aTrack && aTrack.enabled,
         audioMuted: !!aTrack && aTrack.muted,
-        audioLevel: level,
-        speaking: !!aTrack && aTrack.enabled && level > SPEAKING_THRESHOLD,
+        audioLevel: quantizedLevel,
+        speaking: !!aTrack && aTrack.enabled && !aTrack.muted && rawLevel > SPEAKING_THRESHOLD,
         hasVideo: !!vTrack,
         videoLive: !!vTrack && vTrack.readyState === 'live' && !vTrack.muted,
-      });
+      };
+
+      setStatus((prev) =>
+        prev.hasAudio === next.hasAudio &&
+        prev.audioEnabled === next.audioEnabled &&
+        prev.audioMuted === next.audioMuted &&
+        prev.audioLevel === next.audioLevel &&
+        prev.speaking === next.speaking &&
+        prev.hasVideo === next.hasVideo &&
+        prev.videoLive === next.videoLive
+          ? prev
+          : next
+      );
     };
+
+    if (stream) {
+      stream.addEventListener('addtrack', onTracksChanged);
+      stream.addEventListener('removetrack', onTracksChanged);
+    }
+
     // ~8 updates/sec is plenty for status badges + a level meter, and keeps
     // re-renders cheap even with six tiles on screen at once.
     timer = setInterval(tick, 120);
-    tick();
+    initialTimer = setTimeout(tick, 0);
 
     return () => {
       cancelled = true;
       if (timer) clearInterval(timer);
+      if (initialTimer) clearTimeout(initialTimer);
+      if (stream) {
+        stream.removeEventListener('addtrack', onTracksChanged);
+        stream.removeEventListener('removetrack', onTracksChanged);
+      }
       // Only tear down this tile's nodes — the shared context stays alive.
-      try { source?.disconnect(); } catch { /* noop */ }
-      try { analyser?.disconnect(); } catch { /* noop */ }
+      teardownAudio();
+      setStatus(SILENT);
     };
   }, [stream]);
 

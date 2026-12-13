@@ -60,7 +60,7 @@ export default function OnboardingModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="onboarding-modal-title"
-        className="relative z-10 w-full max-w-md flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-base)] shadow-[0_16px_48px_rgba(0,0,0,0.18)]"
+        className="relative z-10 w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-hidden flex flex-col rounded-2xl border border-[var(--border)] bg-[var(--bg-base)] shadow-[0_16px_48px_rgba(0,0,0,0.18)]"
       >
         <div className="flex items-center justify-between gap-3 px-5 pt-4 pb-3 border-b border-[var(--border)] shrink-0">
           <h2
@@ -81,7 +81,7 @@ export default function OnboardingModal({
           </div>
         </div>
 
-        <div className="px-5 py-6">
+        <div className="px-5 py-6 overflow-y-auto min-h-0 flex-1">
           <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--text-muted)] mb-2">
             {step + 1} / {steps.length}
           </p>
@@ -107,7 +107,11 @@ export default function OnboardingModal({
                     {t('create.cameraTitle')}
                   </p>
                   <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                    {t('create.adjustShow')} → {t('create.cameraTitle')}
+                    {t('create.adjustShow')}{' '}
+                    <span className="inline-block rtl:rotate-180" aria-hidden>
+                      →
+                    </span>{' '}
+                    {t('create.cameraTitle')}
                   </p>
                 </div>
                 <button
@@ -143,7 +147,7 @@ export default function OnboardingModal({
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 px-5 pb-4">
+        <div className="flex items-center justify-between gap-2 px-5 py-4 border-t border-[var(--border)] shrink-0">
           {isFirst ? (
             <span />
           ) : (

@@ -41,6 +41,18 @@ export function useSpeechRecognition(
   const [isListening, setIsListening] = useState(false);
 
   const recognitionRef = useRef<SpeechRecognition | null>(null);
+  // Keep latest callback in a ref so `recognition.onresult` never invokes a
+  // stale mount-time closure (e.g. when `clientId` populates after mount).
+  const onTranscriptUpdateRef = useRef(onTranscriptUpdate);
+  useEffect(() => {
+    onTranscriptUpdateRef.current = onTranscriptUpdate;
+  }, [onTranscriptUpdate]);
+
+  // Track real engine lifecycle so rapid release→re-hold queues a clean restart
+  // once `onend` finishes instead of throwing swallowed `InvalidStateError`.
+  const activeRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const pendingRestartRef = useRef(false);
 
   // Check once on mount whether the browser supports Speech API
   const isSupported =
@@ -53,6 +65,7 @@ export function useSpeechRecognition(
   useEffect(() => {
     if (!isSupported) return;
 
+    let disposed = false;
     const SpeechRecognitionAPI =
       window.SpeechRecognition || window.webkitSpeechRecognition!;
 
@@ -65,48 +78,93 @@ export function useSpeechRecognition(
     recognition.lang           = lang;
 
     recognition.onresult = (event: SpeechRecognitionEvent) => {
+      if (disposed) return;
       let fullTranscript = '';
       for (let i = 0; i < event.results.length; i++) {
         fullTranscript += event.results[i][0].transcript;
       }
       setTranscript(fullTranscript);
-      onTranscriptUpdate?.(fullTranscript);
+      onTranscriptUpdateRef.current?.(fullTranscript);
     };
 
     recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
-      // 'no-speech' is common and not a real error — suppress it
-      if (event.error !== 'no-speech') {
+      if (disposed) return;
+      // 'no-speech' and 'aborted' are common and not real errors — suppress them
+      if (event.error !== 'no-speech' && event.error !== 'aborted') {
         console.error('[SpeechRecognition] error:', event.error);
       }
     };
 
     recognition.onend = () => {
+      if (disposed) return;
+      activeRef.current = false;
+      stoppingRef.current = false;
+      if (pendingRestartRef.current) {
+        pendingRestartRef.current = false;
+        try {
+          setTranscript('');
+          recognition.start();
+          activeRef.current = true;
+          setIsListening(true);
+          return;
+        } catch {
+          // Fall through to stopped state
+        }
+      }
       setIsListening(false);
     };
 
     recognitionRef.current = recognition;
 
     return () => {
-      recognition.abort();
+      disposed = true;
+      activeRef.current = false;
+      stoppingRef.current = false;
+      pendingRestartRef.current = false;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try { recognition.abort(); } catch { /* noop */ }
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+      }
+      setIsListening(false);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSupported, lang]);
 
   const startListening = useCallback(() => {
-    if (!recognitionRef.current || isListening) return;
+    const rec = recognitionRef.current;
+    if (!rec) return;
+    if (stoppingRef.current) {
+      // Previous stop() hasn't fired onend yet — queue restart immediately on end.
+      pendingRestartRef.current = true;
+      setTranscript('');
+      setIsListening(true);
+      return;
+    }
+    if (activeRef.current) return;
     try {
       // Clear last round's words so the new answer starts blank.
       setTranscript('');
-      recognitionRef.current.start();
+      rec.start();
+      activeRef.current = true;
       setIsListening(true);
     } catch {
       // Can throw if already started — safe to ignore
     }
-  }, [isListening]);
+  }, []);
 
   const stopListening = useCallback(() => {
-    if (!recognitionRef.current) return;
-    recognitionRef.current.stop();
+    pendingRestartRef.current = false;
+    const rec = recognitionRef.current;
+    if (!rec) {
+      setIsListening(false);
+      return;
+    }
+    if (activeRef.current && !stoppingRef.current) {
+      stoppingRef.current = true;
+      try { rec.stop(); } catch { stoppingRef.current = false; activeRef.current = false; }
+    }
     setIsListening(false);
   }, []);
 

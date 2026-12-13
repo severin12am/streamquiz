@@ -1,18 +1,8 @@
 // ============================================================
 // WhoSmarter — Support page content (per-locale)
 // Rendered by app/support/page.tsx. Falls back to `en`.
+// Subscription management is available behind host sign-in at /upgrade.
 // ============================================================
-
-// Stripe's permanent Customer Portal "login page" link (same URL works for
-// every customer — they verify by email, no whosmarter.com account
-// needed): https://billing.stripe.com/p/login/3cI28q1ZX1h24vTcBkeEo00
-//
-// Deliberately NOT surfaced anywhere on the public site — a bare
-// "cancel/manage subscription" link/button visible to signed-out visitors
-// is unusual UX (no mainstream product does this; subscription management
-// belongs behind sign-in via /upgrade, see app/upgrade/page.tsx). Keep this
-// comment as the answer if a payment provider/compliance review ever asks
-// again "describe the cancellation procedure, send a testable link."
 
 export const support = {
   en: {

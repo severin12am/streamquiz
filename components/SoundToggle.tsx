@@ -3,25 +3,21 @@
 // SoundToggle — mute / unmute game sound effects.
 // ============================================================
 
-import React, { useState } from 'react';
-import { isSoundsMuted, setSoundsMuted } from '@/lib/sounds';
+import React, { useSyncExternalStore } from 'react';
+import { isSoundsMuted, setSoundsMuted, subscribeSoundsMuted } from '@/lib/sounds';
 
 interface SoundToggleProps {
   className?: string;
 }
 
 export default function SoundToggle({ className = '' }: SoundToggleProps) {
-  const [muted, setMuted] = useState(() =>
-    typeof window !== 'undefined' && isSoundsMuted()
-  );
+  const muted = useSyncExternalStore(subscribeSoundsMuted, isSoundsMuted, () => false);
 
   return (
     <button
       type="button"
       onClick={() => {
-        const next = !muted;
-        setSoundsMuted(next);
-        setMuted(next);
+        setSoundsMuted(!muted);
       }}
       aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
       className={`keycap keycap-secondary flex items-center justify-center rounded-full w-9 h-9 sm:w-10 sm:h-10 ${className}`}

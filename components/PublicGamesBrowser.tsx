@@ -9,6 +9,7 @@ import { useLocale } from '@/context/LocaleProvider';
 import { playSound } from '@/lib/sounds';
 import SoundToggle from './SoundToggle';
 import { displayGeographyTopic, isGeographyTopic } from '@/lib/geography/types';
+import { displayPdfTopic, isPdfTopic } from '@/lib/pdf-source';
 
 export type PublicGameSummary = {
   id: string;
@@ -77,7 +78,7 @@ export default function PublicGamesBrowser({ onBack }: PublicGamesBrowserProps) 
 
   return (
     <div className="relative w-full max-w-md">
-      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] end-[max(0.75rem,env(safe-area-inset-right))]" />
+      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] ltr:right-[max(0.75rem,env(safe-area-inset-right))] rtl:left-[max(0.75rem,env(safe-area-inset-left))]" />
       <div className="card elevated flex flex-col gap-5 w-full p-5 sm:p-7">
         <div className="flex items-center gap-2">
           <button
@@ -132,10 +133,18 @@ export default function PublicGamesBrowser({ onBack }: PublicGamesBrowserProps) 
                   <div className="flex items-start gap-2">
                     <div className="flex-1 min-w-0">
                       <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                        {isGeographyTopic(g.topic) ? displayGeographyTopic(g.topic) : g.topic}
+                        {isPdfTopic(g.topic)
+                          ? displayPdfTopic(g.topic)
+                          : isGeographyTopic(g.topic)
+                            ? displayGeographyTopic(g.topic)
+                            : g.topic}
                       </p>
                       <p className="text-xs text-[var(--text-muted)] mt-0.5 leading-relaxed">
-                        {isGeographyTopic(g.topic) ? 'Geography' : difficultyLabel(g.difficulty)}
+                        {isPdfTopic(g.topic)
+                          ? 'PDF'
+                          : isGeographyTopic(g.topic)
+                            ? 'Geography'
+                            : difficultyLabel(g.difficulty)}
                         {' · '}
                         {g.num_questions} Q
                         {' · '}

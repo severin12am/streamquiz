@@ -25,7 +25,10 @@ export default function HomeHeader() {
       <div className="flex justify-end mb-4">
         <LanguageSwitcher />
       </div>
-      <h1 className="text-4xl sm:text-5xl font-bold tracking-tight mb-3 text-[var(--text-primary)]">
+      <h1
+        dir="ltr"
+        className="text-4xl sm:text-5xl font-bold tracking-tight mb-3 text-[var(--text-primary)]"
+      >
         Who
         <button
           type="button"

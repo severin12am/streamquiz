@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   FLOW_BY_ID,
   MODULE_BY_ID,
@@ -51,7 +51,20 @@ export default function IsoScene({
   onSelectZone,
   onPan,
 }: Props) {
-  const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const panRef = useRef(pan);
+  const onPanRef = useRef(onPan);
+  useEffect(() => {
+    panRef.current = pan;
+    onPanRef.current = onPan;
+  }, [pan, onPan]);
+  const drag = useRef<{
+    x: number;
+    y: number;
+    panX: number;
+    panY: number;
+    captured: boolean;
+  } | null>(null);
   const dragged = useRef(false);
   const bounds = useMemo(() => sceneBounds(OPS_MODULES, OPS_ZONES), []);
   const centers = useMemo(() => {
@@ -77,7 +90,9 @@ export default function IsoScene({
     const visible: { id: string; x: number; y: number; hot: boolean }[] = [];
     for (const p of packets) {
       if (selectedFlowId && p.flowId !== selectedFlowId) continue;
-      const u = (playhead - p.t) / TRAVEL;
+      let dt = playhead - p.t;
+      if (dt < -0.5) dt += 1;
+      const u = dt / TRAVEL;
       if (u < 0 || u > 1.2) continue;
       const pt = pointAlong(p.hops, Math.min(1, Math.max(0, u)), centers);
       if (!pt) continue;
@@ -86,32 +101,56 @@ export default function IsoScene({
     return visible;
   }, [packets, playhead, selectedFlowId, selectedPacketId, centers]);
 
-  function onWheel(e: React.WheelEvent) {
-    e.preventDefault();
-    const next = Math.min(2.4, Math.max(0.55, pan.scale * (e.deltaY > 0 ? 0.92 : 1.08)));
-    onPan({ ...pan, scale: next });
-  }
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const cur = panRef.current;
+      const next = Math.min(2.4, Math.max(0.55, cur.scale * (e.deltaY > 0 ? 0.92 : 1.08)));
+      onPanRef.current({ ...cur, scale: next });
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
 
   function onPointerDown(e: React.PointerEvent<SVGSVGElement>) {
     if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
     dragged.current = false;
-    drag.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+    drag.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y, captured: false };
   }
 
   function onPointerMove(e: React.PointerEvent<SVGSVGElement>) {
     if (!drag.current) return;
-    if (Math.abs(e.clientX - drag.current.x) + Math.abs(e.clientY - drag.current.y) > 4) {
+    const dx = e.clientX - drag.current.x;
+    const dy = e.clientY - drag.current.y;
+    if (!dragged.current) {
+      if (Math.abs(dx) + Math.abs(dy) <= 4) return;
       dragged.current = true;
+      if (!drag.current.captured) {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current.captured = true;
+        } catch {
+          // Ignore capture failures on synthetic pointers.
+        }
+      }
     }
     onPan({
       ...pan,
-      x: drag.current.panX + (e.clientX - drag.current.x),
-      y: drag.current.panY + (e.clientY - drag.current.y),
+      x: drag.current.panX + dx,
+      y: drag.current.panY + dy,
     });
   }
 
-  function onPointerUp() {
+  function onPointerUp(e: React.PointerEvent<SVGSVGElement>) {
+    if (drag.current?.captured) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Already released.
+      }
+    }
     drag.current = null;
   }
 
@@ -120,10 +159,10 @@ export default function IsoScene({
 
   return (
     <svg
+      ref={svgRef}
       viewBox={`${bounds.minX} ${bounds.minY} ${bounds.width} ${bounds.height}`}
       role="img"
       aria-label="WhoSmarter architecture map"
-      onWheel={onWheel}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -134,7 +173,7 @@ export default function IsoScene({
       }}
     >
       <g
-        transform={`translate(${pan.x / pan.scale}, ${pan.y / pan.scale}) translate(${cx}, ${cy}) scale(${pan.scale}) translate(${-cx}, ${-cy})`}
+        transform={`translate(${pan.x}, ${pan.y}) translate(${cx}, ${cy}) scale(${pan.scale}) translate(${-cx}, ${-cy})`}
       >
         <g opacity="0.28">
           {gridLines(GRID_COLS, GRID_ROWS).map((line, i) => (

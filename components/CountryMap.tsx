@@ -31,6 +31,10 @@ function loadGeo(): Promise<GeoJSON.FeatureCollection> {
       .then((data: GeoJSON.FeatureCollection) => {
         geoCache = data;
         return data;
+      })
+      .catch((err) => {
+        geoPromise = null;
+        throw err;
       });
   }
   return geoPromise;
@@ -43,16 +47,17 @@ export default function CountryMap({
 }: CountryMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const scopeKey = scopeCodes.join(',');
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     let cancelled = false;
+    let rafId: number | null = null;
     const focus = focusCode.toUpperCase();
-    const scopeSet = new Set(
-      (scopeCodes.length ? scopeCodes : [focus]).map((c) => c.toUpperCase()),
-    );
+    const scopeList = scopeKey ? scopeKey.split(',').filter(Boolean) : [focus];
+    const scopeSet = new Set(scopeList.map((c) => c.toUpperCase()));
     // Drawing an entire continent every round is fine; World (100+) is too heavy.
     const drawAllScope = scopeSet.size > 0 && scopeSet.size <= 60;
 
@@ -127,15 +132,27 @@ export default function CountryMap({
       }
 
       // Leaflet needs a kick after layout in flex containers.
-      requestAnimationFrame(() => map.invalidateSize());
-    });
+      rafId = requestAnimationFrame(() => {
+        if (!cancelled) map.invalidateSize();
+      });
+    }).catch(() => {});
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (!cancelled) map.invalidateSize();
+          })
+        : null;
+    ro?.observe(el);
 
     return () => {
       cancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
       map.remove();
       mapRef.current = null;
     };
-  }, [focusCode, scopeCodes.join(',')]);
+  }, [focusCode, scopeKey]);
 
   return (
     <div

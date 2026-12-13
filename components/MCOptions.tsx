@@ -10,6 +10,7 @@
 // ============================================================
 
 import React from 'react';
+import { isMcAnswerCorrect } from '@/lib/mc-utils';
 import { playerInitial } from '@/lib/player-colors';
 import type { OptionPick } from './QuestionPanel';
 
@@ -48,7 +49,7 @@ export default function MCOptions({
     <div className="grid grid-cols-2 gap-1.5 sm:gap-2 w-full max-w-lg pb-1">
       {options.map((option, i) => {
         const pickedByMe  = myPick === i;
-        const isCorrect   = revealed && option === correctAnswer;
+        const isCorrect   = revealed && isMcAnswerCorrect(option, correctAnswer);
         const isWrongPick = revealed && pickedByMe && !isCorrect;
         const picks       = picksByOption?.[i] ?? [];
 
@@ -72,7 +73,7 @@ export default function MCOptions({
             onClick={() => canSelect && onSelect(i)}
             aria-disabled={!canSelect || undefined}
             className={[
-              'keycap keycap-glass relative flex items-start gap-1.5 sm:gap-2 p-2 sm:p-2.5 rounded-xl text-left font-medium text-xs sm:text-sm',
+              'keycap keycap-glass relative flex items-start gap-1.5 sm:gap-2 p-2 sm:p-2.5 rounded-xl text-start font-medium text-xs sm:text-sm',
               variantClass,
               canSelect ? 'cursor-pointer' : revealed ? 'keycap-revealed cursor-default' : 'cursor-default opacity-90 pointer-events-none',
             ].join(' ')}
@@ -113,7 +114,7 @@ export default function MCOptions({
             )}
 
             {/* Tags */}
-            <span className="flex flex-col items-end gap-1 ml-auto flex-shrink-0">
+            <span className="flex flex-col items-end gap-1 ms-auto flex-shrink-0">
               {/* Your pick tag while the round is still open (pre-reveal) */}
               {pickedByMe && !revealed && (
                 <span

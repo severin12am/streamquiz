@@ -14,11 +14,21 @@
 // Returns: { gameId, questions, provider }
 // ============================================================
 
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { validateConfig, generateQuestions } from '@/lib/question-generator';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
-import { consumeCreateQuota } from '@/lib/creator-quota';
+import {
+  consumeCreateQuota,
+  refundCreateQuota,
+  type QuotaSnapshot,
+  type QuotaTier,
+} from '@/lib/creator-quota';
 import { fetchTierForWebUser, webQuotaKey } from '@/lib/web-subscriptions';
+import {
+  inspectBearerAuth,
+  isIosSecretSatisfied,
+  isValidExternalQuotaKey,
+} from '@/lib/server-auth';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { insertTelemetryEvent } from '@/lib/telemetry-server';
 import { platformFromClientHeader } from '@/lib/telemetry-shared';
@@ -46,80 +56,99 @@ function validAnswerSeconds(v: unknown): number {
 export async function POST(req: NextRequest) {
   // ---- 1. Rate limit ----
   const rl = enforce(req, { name: 'create-game', limit: LIMIT, windowMs: WINDOW_MS });
+  const clientPlatform = req.headers.get('x-whosmarter-client')?.trim().toLowerCase();
+  const isIosClient = clientPlatform === 'ios';
+  const platform = platformFromClientHeader(clientPlatform);
+
   if (!rl.ok) {
-    void insertTelemetryEvent({
-      event: 'create_failed',
-      platform: platformFromClientHeader(req.headers.get('x-whosmarter-client')),
-      status: 'rate_limit',
-    });
+    after(() =>
+      insertTelemetryEvent({
+        event: 'create_failed',
+        platform,
+        status: 'rate_limit',
+      }),
+    );
     return NextResponse.json(
       { error: 'Too many games created. Please wait a moment and try again.' },
       { status: 429, headers: rateLimitHeaders(rl) },
     );
   }
 
-  const admin = getSupabaseAdmin();
-
-  // ---- 2. Host identity (web = Google JWT; iOS = no auth) ----
-  // Web: Bearer token from Supabase Auth (Google sign-in).
-  // iOS: send X-WhoSmarter-Client: ios — no Google account; rate-limited only.
-  const authHeader = req.headers.get('authorization') ?? '';
-  const token = authHeader.toLowerCase().startsWith('bearer ')
-    ? authHeader.slice(7).trim()
-    : '';
-  const clientPlatform = req.headers.get('x-whosmarter-client')?.trim().toLowerCase();
-  const isIosClient = clientPlatform === 'ios';
-  const platform = platformFromClientHeader(clientPlatform);
+  // ---- 2. Host identity (web = Google JWT; iOS = compatible header + optional IOS_APP_SECRET) ----
+  const auth = await inspectBearerAuth(req, () => getSupabaseAdmin());
+  if (auth.status === 'invalid') {
+    return NextResponse.json(
+      { error: 'Your session has expired. Please sign in again.' },
+      { status: 401, headers: rateLimitHeaders(rl) },
+    );
+  }
 
   let hostUserId: string | null = null;
-
-  if (token) {
-    const { data: userData, error: authErr } = await admin.auth.getUser(token);
-    if (authErr || !userData?.user) {
-      return NextResponse.json(
-        { error: 'Your session has expired. Please sign in again.' },
-        { status: 401, headers: rateLimitHeaders(rl) },
-      );
-    }
-    hostUserId = userData.user.id;
-  } else if (!isIosClient) {
+  if (auth.status === 'valid') {
+    hostUserId = auth.user.id;
+  } else if (!isIosClient || !isIosSecretSatisfied(req)) {
     return NextResponse.json(
       { error: 'You must be signed in to create a game.' },
       { status: 401, headers: rateLimitHeaders(rl) },
     );
   }
 
+  const admin = getSupabaseAdmin();
+
+  let consumedQuotaKey: string | null = null;
+  let consumedTier: QuotaTier | null = null;
+
   try {
     const body = await req.json();
 
-    // ---- 3. Validate + generate ----
+    // ---- 3. Validate ----
     const validation = validateConfig(body);
     if (!validation.ok) {
-      void insertTelemetryEvent({ event: 'create_failed', platform, status: 'validation' });
+      after(() => insertTelemetryEvent({ event: 'create_failed', platform, status: 'validation' }));
       return NextResponse.json({ error: validation.error }, { status: 400, headers: rateLimitHeaders(rl) });
     }
 
     // ---- 3a. Server-side create quota ----
-    // iOS: keyed by X-Quota-Key (RevenueCat app user id), tier from
-    //      RevenueCat.
-    // Web: keyed by 'web:{auth uid}', tier from the Stripe-backed
-    //      web_subscriptions table (free = 5 lifetime, then subscribe).
-    // Consume BEFORE the AI call so a blocked user spends no tokens.
-    // Returns null when exceeded.
-    const quotaKey = req.headers.get('x-quota-key')?.trim();
-    let quota = null;
-    if (quotaKey) {
-      quota = await consumeCreateQuota(admin, quotaKey);
-    } else if (hostUserId) {
+    // Authenticated web host ALWAYS uses `web:{hostUserId}` (X-Quota-Key
+    // cannot override a signed-in host or spoof the `web:` namespace).
+    const rawQuotaKey = req.headers.get('x-quota-key')?.trim() ?? '';
+    let quota: QuotaSnapshot | null = null;
+
+    if (hostUserId) {
       const tier = await fetchTierForWebUser(admin, hostUserId);
-      quota = await consumeCreateQuota(admin, webQuotaKey(hostUserId), tier);
+      const key = webQuotaKey(hostUserId);
+      quota = await consumeCreateQuota(admin, key, tier);
+      if (quota) {
+        consumedQuotaKey = key;
+        consumedTier = quota.tier;
+      }
+    } else if (rawQuotaKey) {
+      if (!isValidExternalQuotaKey(rawQuotaKey)) {
+        return NextResponse.json(
+          { error: 'Invalid quota key.' },
+          { status: 400, headers: rateLimitHeaders(rl) },
+        );
+      }
+      quota = await consumeCreateQuota(admin, rawQuotaKey);
+      if (quota) {
+        consumedQuotaKey = rawQuotaKey;
+        consumedTier = quota.tier;
+      }
+    } else if (process.env.REQUIRE_IOS_QUOTA_KEY?.trim() === '1') {
+      return NextResponse.json(
+        { error: 'Quota key required.' },
+        { status: 401, headers: rateLimitHeaders(rl) },
+      );
     }
-    if ((quotaKey || hostUserId) && !quota) {
-      void insertTelemetryEvent({
-        event: 'quota_exceeded',
-        platform,
-        status: 'create',
-      });
+
+    if ((hostUserId || rawQuotaKey) && !quota) {
+      after(() =>
+        insertTelemetryEvent({
+          event: 'quota_exceeded',
+          platform,
+          status: 'create',
+        }),
+      );
       return NextResponse.json(
         { error: 'Create quota exceeded', code: 'quota_exceeded' },
         { status: 402, headers: rateLimitHeaders(rl) },
@@ -131,7 +160,7 @@ export async function POST(req: NextRequest) {
     try {
       ({ questions, provider } = await generateQuestions(validation.config));
     } catch (genErr) {
-      void insertTelemetryEvent({ event: 'create_failed', platform, status: 'generate' });
+      after(() => insertTelemetryEvent({ event: 'create_failed', platform, status: 'generate' }));
       throw genErr;
     }
 
@@ -145,6 +174,21 @@ export async function POST(req: NextRequest) {
     const numQuestions = questions.length;
     const sourceText = validation.config.sourceText ?? null;
 
+    // Probe whether the private `game_sources` table (v20) exists BEFORE
+    // inserting `games`. If v20 SQL hasn't been applied yet, put `source_text`
+    // directly on the initial INSERT (a post-insert UPDATE would be rejected
+    // by v19's `games_lock_setup_columns_trg` BEFORE UPDATE trigger).
+    let hasGameSources = false;
+    if (sourceText) {
+      const { error: probeErr } = await admin.from('game_sources').select('game_id').limit(0);
+      hasGameSources = !probeErr || (probeErr.code !== '42P01' && probeErr.code !== 'PGRST205');
+      if (!hasGameSources) {
+        console.warn('[create-game] game_sources table missing; storing on games.source_text until v20 SQL runs');
+      }
+    }
+
+    // Store PDF source_text in private service-role-only `game_sources` table
+    // when v20 is installed (fixes anonymous PDF dump via RLS).
     const { data, error } = await admin
       .from('games')
       .insert({
@@ -160,41 +204,56 @@ export async function POST(req: NextRequest) {
         status: 'waiting',
         phase: 'waiting',
         host_user_id: hostUserId,
-        source_text: sourceText,
+        source_text: sourceText && !hasGameSources ? sourceText : null,
       })
       .select('id')
       .single();
 
     if (error || !data) {
-      void insertTelemetryEvent({ event: 'create_failed', platform, status: 'insert' });
+      after(() => insertTelemetryEvent({ event: 'create_failed', platform, status: 'insert' }));
       throw new Error(error?.message ?? 'Failed to create the game.');
     }
 
     const gameId = (data as { id: string }).id;
+
+    if (sourceText && hasGameSources) {
+      const { error: srcErr } = await admin
+        .from('game_sources')
+        .insert({ game_id: gameId, source_text: sourceText });
+      if (srcErr) {
+        console.error('[create-game] Failed to store game_sources:', srcErr.message);
+      }
+    }
+
+    // Success — keep consumed quota.
+    consumedQuotaKey = null;
+    consumedTier = null;
 
     // Privacy-safe product metrics (no topic, email, host_user_id, or IP).
     const bodyLocale =
       typeof (body as Record<string, unknown>).locale === 'string'
         ? String((body as Record<string, unknown>).locale).trim().slice(0, 8)
         : null;
-    void insertTelemetryEvent({
-      event: 'game_created',
-      game_ref: gameId,
-      platform,
-      locale: bodyLocale || null,
-      difficulty: validation.config.difficulty,
-      game_mode: gameMode,
-      mc_mode: validation.config.mcMode,
-      cameras_on: camerasEnabled,
-      num_questions: numQuestions,
-      player_count: 1,
-      is_public: isPublic,
-    });
+    after(() =>
+      insertTelemetryEvent({
+        event: 'game_created',
+        game_ref: gameId,
+        platform,
+        locale: bodyLocale || null,
+        difficulty: validation.config.difficulty,
+        game_mode: gameMode,
+        mc_mode: validation.config.mcMode,
+        cameras_on: camerasEnabled,
+        num_questions: numQuestions,
+        player_count: 1,
+        is_public: isPublic,
+      }),
+    );
 
     // Public games appear on the home listing — nudge Bing to recrawl it.
     // Do not submit /game/{id} (ephemeral rooms; disallowed in robots.txt).
     if (isPublic) {
-      notifyPublicGamesListingChanged();
+      after(() => notifyPublicGamesListingChanged());
     }
 
     return NextResponse.json(
@@ -202,8 +261,14 @@ export async function POST(req: NextRequest) {
       { headers: rateLimitHeaders(rl) },
     );
   } catch (err) {
+    if (consumedQuotaKey && consumedTier) {
+      await refundCreateQuota(admin, consumedQuotaKey, consumedTier);
+    }
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[create-game] Error:', message);
-    return NextResponse.json({ error: message }, { status: 500, headers: rateLimitHeaders(rl) });
+    return NextResponse.json(
+      { error: 'Failed to create the quiz. Please try again.' },
+      { status: 500, headers: rateLimitHeaders(rl) },
+    );
   }
 }

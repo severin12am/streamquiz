@@ -38,6 +38,8 @@ export default function JoinScreen({ asHost, full, onJoin }: JoinScreenProps) {
     try {
       saveName(trimmed);
       await onJoin(trimmed);
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : t('create.errorGeneric'));
     } finally {
       setJoining(false);
     }
@@ -45,7 +47,7 @@ export default function JoinScreen({ asHost, full, onJoin }: JoinScreenProps) {
 
   return (
     <div className="relative flex min-h-dvh items-center justify-center p-4 sm:p-6">
-      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] end-[max(0.75rem,env(safe-area-inset-right))]" />
+      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] ltr:right-[max(0.75rem,env(safe-area-inset-right))] rtl:left-[max(0.75rem,env(safe-area-inset-left))]" />
       <form
         onSubmit={handleSubmit}
         className="card elevated flex flex-col gap-5 w-full max-w-sm p-5 sm:p-7 text-center"

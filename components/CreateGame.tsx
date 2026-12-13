@@ -61,7 +61,11 @@ interface CreateGameProps {
 }
 
 function savePendingCreate(form: PendingCreateForm) {
-  sessionStorage.setItem(PENDING_CREATE_KEY, JSON.stringify(form));
+  try {
+    sessionStorage.setItem(PENDING_CREATE_KEY, JSON.stringify(form));
+  } catch {
+    // Ignore restricted storage or quota exceeded errors.
+  }
 }
 
 function loadPendingCreate(): PendingCreateForm | null {
@@ -75,7 +79,11 @@ function loadPendingCreate(): PendingCreateForm | null {
 }
 
 function clearPendingCreate() {
-  sessionStorage.removeItem(PENDING_CREATE_KEY);
+  try {
+    sessionStorage.removeItem(PENDING_CREATE_KEY);
+  } catch {
+    // Ignore restricted storage errors.
+  }
 }
 
 export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: CreateGameProps) {
@@ -283,7 +291,7 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
           num_questions: form.numQuestions,
           mc_mode: form.mcMode,
           game_mode: form.gameMode,
-          answer_seconds: form.answerSeconds,
+          answer_seconds: form.gameMode === 'regular' ? form.answerSeconds : 20,
           cameras_enabled: form.camerasEnabled,
           is_public: !form.inviteOnly,
           locale: form.locale,
@@ -394,7 +402,7 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
   // -------------------------------------------------------
   return (
     <div className="relative w-full max-w-md">
-      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] end-[max(0.75rem,env(safe-area-inset-right))]" />
+      <SoundToggle className="fixed z-40 top-[max(0.75rem,env(safe-area-inset-top))] ltr:right-[max(0.75rem,env(safe-area-inset-right))] rtl:left-[max(0.75rem,env(safe-area-inset-left))]" />
       <form
       onSubmit={handleCreate}
       className="card elevated flex flex-col gap-6 w-full p-5 sm:p-7"
@@ -545,7 +553,7 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
       {/* ---- Submit button ---- */}
       <button
         type="submit"
-        disabled={loading || authLoading}
+        disabled={loading || authLoading || pdfBusy}
         className="keycap keycap-primary py-3.5 rounded-xl font-semibold text-base text-white"
       >
         {loading ? (
@@ -632,7 +640,7 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
                   key={m}
                   type="button"
                   onClick={() => setGameMode(m)}
-                  className={`keycap flex-1 py-2.5 px-3 rounded-xl text-sm font-medium text-left ${
+                  className={`keycap flex-1 py-2.5 px-3 rounded-xl text-sm font-medium text-start ${
                     gameMode === m ? 'keycap-primary' : 'keycap-secondary'
                   }`}
                 >
@@ -820,7 +828,7 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
               playSound('click');
               onBrowseOpen?.();
             }}
-            className="keycap keycap-secondary w-full py-3 px-4 rounded-xl text-left flex flex-col gap-0.5"
+            className="keycap keycap-secondary w-full py-3 px-4 rounded-xl text-start flex flex-col gap-0.5"
           >
             <span className="text-sm font-medium text-[var(--text-primary)]">
               {t('create.browseOpenGames')}
@@ -862,7 +870,12 @@ export default function CreateGame({ onBrowseOpen, revealCameraSetting = 0 }: Cr
           {user && (
             <button
               type="button"
-              onClick={() => signOut()}
+              onClick={() => {
+                setQuotaExceeded(false);
+                setError(null);
+                setShowAuthPrompt(false);
+                void signOut();
+              }}
               className="underline hover:text-[var(--text-secondary)]"
             >
               {t('auth.signOut')}

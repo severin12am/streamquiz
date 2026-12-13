@@ -1,10 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // Ship browser source maps in production so a minified runtime error
-  // (e.g. the "Cannot read properties of undefined" crashes) maps back to
-  // the real file/line in DevTools instead of an opaque hashed chunk.
-  productionBrowserSourceMaps: true,
+  // Keep browser source maps off in production so internal comments,
+  // ops endpoints, and billing notes are not shipped in public .js.map files.
+  productionBrowserSourceMaps: false,
 };
 
 export default nextConfig;

@@ -60,7 +60,7 @@ const FORBIDDEN_KEYS = new Set([
   'authorization',
   'access_token',
   'quota_key',
-  'quotaKey',
+  'quotakey',
 ]);
 
 const DIFFICULTIES = new Set(['easy', 'medium', 'hard']);
@@ -117,7 +117,7 @@ function sanitizeBody(
     typeof raw.game_mode === 'string' && GAME_MODES.has(raw.game_mode) ? raw.game_mode : null;
 
   const locale = clampLocale(raw.locale);
-  const num_questions = clampInt(raw.num_questions, 3, 20);
+  const num_questions = clampInt(raw.num_questions, 3, 250);
   const player_count = clampInt(raw.player_count, 1, 6);
 
   const webrtc_pairs_total = clampInt(raw.webrtc_pairs_total, 0, 30);
@@ -125,13 +125,16 @@ function sanitizeBody(
   const webrtc_pairs_relay = clampInt(raw.webrtc_pairs_relay, 0, 30);
   const webrtc_pairs_failed = clampInt(raw.webrtc_pairs_failed, 0, 30);
 
+  // Cap per-game reported media bytes to 10 GB so unauthenticated callers
+  // cannot poison Coturn cost projections or overflow Postgres BIGINT.
+  const MAX_TELEMETRY_BYTES = 10_000_000_000;
   let bytes_sent_total: number | null = null;
   let bytes_recv_total: number | null = null;
   if (typeof raw.bytes_sent_total === 'number' && Number.isFinite(raw.bytes_sent_total)) {
-    bytes_sent_total = roundTelemetryBytes(Math.max(0, raw.bytes_sent_total));
+    bytes_sent_total = roundTelemetryBytes(Math.min(MAX_TELEMETRY_BYTES, Math.max(0, raw.bytes_sent_total)));
   }
   if (typeof raw.bytes_recv_total === 'number' && Number.isFinite(raw.bytes_recv_total)) {
-    bytes_recv_total = roundTelemetryBytes(Math.max(0, raw.bytes_recv_total));
+    bytes_recv_total = roundTelemetryBytes(Math.min(MAX_TELEMETRY_BYTES, Math.max(0, raw.bytes_recv_total)));
   }
 
   let relay_provider: string | null = null;
@@ -205,6 +208,11 @@ export async function POST(req: NextRequest) {
       { error: 'Too many requests' },
       { status: 429, headers: rateLimitHeaders(rl) },
     );
+  }
+
+  const contentLen = Number(req.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLen) && contentLen > 4096) {
+    return NextResponse.json({ error: 'Payload too large' }, { status: 413, headers: rateLimitHeaders(rl) });
   }
 
   let raw: Record<string, unknown>;

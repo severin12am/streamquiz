@@ -38,7 +38,11 @@ export function LocaleProvider({ children }: { children: React.ReactNode }) {
     if (!ready) return;
     document.documentElement.lang = locale;
     document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
-    localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    try {
+      localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    } catch {
+      // Ignore storage failures in restricted browsing modes.
+    }
   }, [locale, ready]);
 
   const setLocale = useCallback((next: Locale) => {

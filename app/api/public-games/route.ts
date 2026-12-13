@@ -16,6 +16,8 @@ const LIMIT = Number(process.env.RL_PUBLIC_GAMES_LIMIT) || 30;
 const WINDOW_MS = Number(process.env.RL_PUBLIC_GAMES_WINDOW_MS) || 60_000;
 const STALE_HOURS = 6;
 const LIST_LIMIT = 30;
+const FETCH_LIMIT = 100;
+const EMPTY_GHOST_GRACE_MS = 2 * 60_000;
 
 export type PublicGameSummary = {
   id: string;
@@ -49,7 +51,7 @@ export async function GET(req: NextRequest) {
       .eq('status', 'waiting')
       .gt('created_at', cutoff)
       .order('created_at', { ascending: false })
-      .limit(LIST_LIMIT);
+      .limit(FETCH_LIMIT);
 
     if (error) throw new Error(error.message);
 
@@ -81,6 +83,7 @@ export async function GET(req: NextRequest) {
       counts.set(gid, (counts.get(gid) ?? 0) + 1);
     }
 
+    const now = Date.now();
     const list: PublicGameSummary[] = rows
       .map((g) => {
         const player_count = counts.get(g.id) ?? 0;
@@ -96,7 +99,16 @@ export async function GET(req: NextRequest) {
           max_players: MAX_PLAYERS,
         };
       })
-      .filter((g) => g.player_count < MAX_PLAYERS);
+      .filter((g) => {
+        if (g.player_count >= MAX_PLAYERS) return false;
+        // Hide abandoned 0-player ghost lobbies after 2 minutes.
+        if (g.player_count === 0) {
+          const ageMs = now - new Date(g.created_at).getTime();
+          if (Number.isFinite(ageMs) && ageMs > EMPTY_GHOST_GRACE_MS) return false;
+        }
+        return true;
+      })
+      .slice(0, LIST_LIMIT);
 
     return NextResponse.json({ games: list }, { headers: rateLimitHeaders(rl) });
   } catch (err) {

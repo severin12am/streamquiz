@@ -103,19 +103,27 @@ function parseGeographyPayload(raw: unknown): GeographyConfig | { error: string 
   return { types: normalized, regions };
 }
 
+const MAX_RAW_PDF_INPUT_CHARS = MAX_PDF_TEXT_CHARS * 4;
+const PAGE_CAP_NOTE_RE = /\s*(\[Quiz uses the first \d+ of \d+ pages\.\])\s*$/;
+
 function parseSourceText(raw: unknown): string | { error: string } | undefined {
   if (raw == null) return undefined;
   if (typeof raw !== 'string') {
     return { error: 'Invalid PDF source text.' };
   }
-  const text = truncatePdfText(raw);
-  if (text.length < 40) {
+  // Bound input length before regex whitespace normalization to avoid CPU/memory spikes.
+  const bounded = raw.length > MAX_RAW_PDF_INPUT_CHARS ? raw.slice(0, MAX_RAW_PDF_INPUT_CHARS) : raw;
+  const pageNoteMatch = PAGE_CAP_NOTE_RE.exec(bounded);
+  const pageNote = pageNoteMatch?.[1] ?? '';
+  const bodyWithoutNote = pageNoteMatch ? bounded.slice(0, pageNoteMatch.index) : bounded;
+
+  const normalizedBody = bodyWithoutNote.replace(/\s+/g, ' ').trim();
+  if (normalizedBody.length < 40) {
     return { error: 'PDF text is too short to build a quiz.' };
   }
-  if (text.length > MAX_PDF_TEXT_CHARS + 80) {
-    return { error: 'PDF text is too long.' };
-  }
-  return text;
+
+  const truncated = truncatePdfText(normalizedBody);
+  return pageNote ? `${truncated}\n\n${pageNote}` : truncated;
 }
 
 /**
@@ -170,7 +178,8 @@ export function validateConfig(body: unknown): ValidationResult {
     return { ok: false, error: 'Invalid difficulty.' };
   }
 
-  const rawCount = Number(b.num_questions) || 5;
+  const parsedCount = Number(b.num_questions);
+  const rawCount = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.round(parsedCount) : 5;
   const count = geography?.types.includes('eliminate')
     ? Math.min(Math.max(rawCount, 3), 250)
     : Math.min(Math.max(rawCount, 3), 20);
@@ -193,6 +202,101 @@ export interface GenerateResult {
   questions: Question[];
   provider: string;
   model: string;
+}
+
+function sanitizeOpenEndedQuestion(raw: unknown): Question {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Open-ended question must be an object.');
+  }
+  const q = raw as Record<string, unknown>;
+  const question = typeof q.question === 'string' ? q.question.trim() : '';
+  const correctAnswer =
+    typeof q.correct_answer === 'string'
+      ? q.correct_answer.trim()
+      : typeof q.correct_answer === 'number'
+        ? String(q.correct_answer)
+        : '';
+
+  if (!question) {
+    throw new Error('Open-ended question missing question text.');
+  }
+  if (!correctAnswer) {
+    throw new Error(`Open-ended question missing correct_answer: ${question.slice(0, 60)}`);
+  }
+
+  const accepted = Array.isArray(q.accepted_answers)
+    ? [
+        ...new Set(
+          q.accepted_answers
+            .filter((a) => typeof a === 'string' || typeof a === 'number')
+            .map((a) => String(a).trim())
+            .filter(Boolean)
+            .slice(0, 10),
+        ),
+      ]
+    : [];
+
+  return {
+    question,
+    correct_answer: correctAnswer,
+    accepted_answers: accepted,
+  };
+}
+
+/**
+ * Parse and validate raw LLM JSON text into clean Question[] (pure, unit-testable).
+ */
+export function parseGeneratedQuestions(
+  content: string,
+  mcMode: boolean,
+  count: number,
+): Question[] {
+  // Strip accidental markdown code fences if the model adds them.
+  const cleaned = content
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new Error('AI returned invalid JSON. Try again.');
+  }
+
+  let rawItems: unknown[];
+  if (Array.isArray(parsed)) {
+    rawItems = parsed;
+  } else if (
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    'questions' in parsed &&
+    Array.isArray((parsed as Record<string, unknown>).questions)
+  ) {
+    rawItems = (parsed as { questions: unknown[] }).questions;
+  } else if (parsed !== null && typeof parsed === 'object') {
+    const firstArray = Object.values(parsed as Record<string, unknown>).find(Array.isArray);
+    if (firstArray) {
+      rawItems = firstArray as unknown[];
+    } else {
+      throw new Error('Unexpected response format from the AI.');
+    }
+  } else {
+    throw new Error('Unexpected response format from the AI.');
+  }
+
+  const bounded = rawItems.slice(0, count);
+  const questions: Question[] = mcMode
+    ? bounded.map((q) => sanitizeMcQuestion(q as Question))
+    : bounded.map((q) => sanitizeOpenEndedQuestion(q));
+
+  // games.num_questions has CHECK (num_questions BETWEEN 3 AND 250)
+  const minRequired = Math.min(3, count);
+  if (questions.length < minRequired) {
+    throw new Error('Not enough valid questions were generated. Please try again.');
+  }
+
+  return questions;
 }
 
 /**
@@ -257,49 +361,7 @@ export async function generateQuestions(
     },
   );
 
-  // Strip accidental markdown code fences if the model adds them.
-  const cleaned = content
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '')
-    .trim();
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(cleaned);
-  } catch {
-    throw new Error('AI returned invalid JSON. Try again.');
-  }
-
-  let questions: Question[];
-  if (Array.isArray(parsed)) {
-    questions = parsed as Question[];
-  } else if (
-    parsed !== null &&
-    typeof parsed === 'object' &&
-    'questions' in parsed &&
-    Array.isArray((parsed as Record<string, unknown>).questions)
-  ) {
-    questions = (parsed as { questions: Question[] }).questions;
-  } else {
-    const firstArray = Object.values(parsed as object).find(Array.isArray);
-    if (firstArray) {
-      questions = firstArray as Question[];
-    } else {
-      throw new Error('Unexpected response format from the AI.');
-    }
-  }
-
-  // Trim to requested count (model may return more).
-  questions = questions.slice(0, count);
-
-  // MC mode: validate structure and align correct_answer to an option.
-  if (mcMode) {
-    questions = questions.map((q) => sanitizeMcQuestion(q));
-  }
-
-  if (questions.length === 0) {
-    throw new Error('No questions were generated. Please try a different topic.');
-  }
+  const questions = parseGeneratedQuestions(content, mcMode, count);
 
   return { questions, provider, model };
 }

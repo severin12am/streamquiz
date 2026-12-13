@@ -5,6 +5,7 @@
 import type { Question } from '@/lib/types';
 import mapCodesJson from '@/data/map-codes.json';
 import {
+  getAllCountries,
   getCountriesInRegions,
   pickDistractors,
   shuffle,
@@ -32,9 +33,19 @@ function withCurrency(pool: CountryRecord[]): CountryRecord[] {
 function fourOptions(
   correctLabel: string,
   distractorLabels: string[],
-): [string, string, string, string] {
-  const opts = shuffle([correctLabel, ...distractorLabels]).slice(0, 4);
-  while (opts.length < 4) opts.push(correctLabel + opts.length);
+): [string, string, string, string] | null {
+  const seen = new Set<string>([correctLabel.trim().toLowerCase()]);
+  const uniqueDistractors: string[] = [];
+  for (const d of distractorLabels) {
+    const trimmed = d.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    uniqueDistractors.push(trimmed);
+    if (uniqueDistractors.length === 3) break;
+  }
+  if (uniqueDistractors.length < 3) return null;
+  const opts = shuffle([correctLabel, ...uniqueDistractors]);
   return opts as [string, string, string, string];
 }
 
@@ -49,13 +60,14 @@ function buildMapQuestion(
   pool: CountryRecord[],
   mcMode: boolean,
   scopeCodes: string[],
-): Question {
+): Question | null {
   const forceMc = !mcMode; // map ID always has options when MC off
   const distractors = pickDistractors(pool, country, 3);
   const options = fourOptions(
     country.name,
     distractors.map((d) => d.name),
   );
+  if (!options) return null;
   return {
     // Stem is identical for all map IDs — uniqueness is map_country / answer.
     question: 'Which country is highlighted on the map?',
@@ -84,16 +96,17 @@ function buildCapitalOf(
   country: CountryRecord,
   pool: CountryRecord[],
   mcMode: boolean,
-): Question {
+): Question | null {
   const capital = country.capital!;
   const distractors = pickDistractors(withCapital(pool), country, 3);
   const options = fourOptions(
     capital,
     distractors.map((d) => d.capital!),
   );
+  if (mcMode && !options) return null;
   return {
     question: `What is the capital of ${country.name}?`,
-    options: mcMode ? options : undefined,
+    options: mcMode ? options! : undefined,
     correct_answer: capital,
     accepted_answers: [capital],
   };
@@ -103,43 +116,82 @@ function buildCountryOfCapital(
   country: CountryRecord,
   pool: CountryRecord[],
   mcMode: boolean,
-): Question {
+): Question | null {
   const capital = country.capital!;
   const distractors = pickDistractors(withCapital(pool), country, 3);
   const options = fourOptions(
     country.name,
     distractors.map((d) => d.name),
   );
+  if (mcMode && !options) return null;
   return {
     question: `${capital} is the capital of which country?`,
-    options: mcMode ? options : undefined,
+    options: mcMode ? options! : undefined,
     correct_answer: country.name,
     accepted_answers: baseAccepted(country.name, country.official),
   };
+}
+
+// Countries whose countries.json alphabetical currencies[0] is not their
+// primary/expected currency (e.g. ZW lists Botswana pula first; CU lists retired CUC first).
+const PREFERRED_CURRENCY_CODE: Record<string, string> = {
+  CU: 'CUP',
+  ZW: 'USD',
+};
+
+function primaryCurrencyOf(country: CountryRecord) {
+  const pref = PREFERRED_CURRENCY_CODE[country.code];
+  if (pref) {
+    const found = country.currencies.find((c) => c.code === pref);
+    if (found) return found;
+  }
+  return country.currencies[0]!;
 }
 
 function buildCurrency(
   country: CountryRecord,
   pool: CountryRecord[],
   mcMode: boolean,
-): Question {
-  const cur = country.currencies[0]!;
+): Question | null {
+  const cur = primaryCurrencyOf(country);
   const label = cur.name;
-  // Prefer distractors with different currency names
-  const others = shuffle(
-    withCurrency(pool).filter(
-      (c) => c.code !== country.code && c.currencies[0]?.name !== label,
+  // Exclude ALL currencies used by this country so a secondary official currency
+  // never appears as a "wrong" distractor, and deduplicate distractor names
+  // (preventing ["Polish złoty", "Euro", "Euro", "Euro"]).
+  const ownNames = new Set(country.currencies.map((c) => c.name.trim().toLowerCase()));
+  const collectDistractors = (source: CountryRecord[], seen: Set<string>): string[] => {
+    const out: string[] = [];
+    for (const c of shuffle(withCurrency(source))) {
+      if (c.code === country.code) continue;
+      const cand = primaryCurrencyOf(c).name.trim();
+      const key = cand.toLowerCase();
+      if (!cand || ownNames.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      out.push(cand);
+      if (out.length >= 3) break;
+    }
+    return out;
+  };
+
+  const seen = new Set<string>([label.trim().toLowerCase()]);
+  const distractors = collectDistractors(pool, seen);
+  if (distractors.length < 3) {
+    distractors.push(...collectDistractors(getAllCountries(), seen));
+  }
+  const options = fourOptions(label, distractors);
+  if (!options) return null;
+
+  const accepted = [
+    ...new Set(
+      country.currencies.flatMap((c) => [c.name, c.code]).filter(Boolean),
     ),
-  ).slice(0, 3);
-  const options = fourOptions(
-    label,
-    others.map((d) => d.currencies[0]!.name),
-  );
+  ];
+
   return {
     question: `What is the currency of ${country.name}?`,
     options: mcMode ? options : undefined,
     correct_answer: label,
-    accepted_answers: [label, cur.code, ...(cur.symbol ? [cur.symbol] : [])],
+    accepted_answers: accepted,
   };
 }
 
@@ -165,12 +217,13 @@ function buildFlagOf(
 function buildCountryOfFlag(
   country: CountryRecord,
   pool: CountryRecord[],
-): Question {
+): Question | null {
   const distractors = pickDistractors(pool, country, 3);
   const options = fourOptions(
     country.name,
     distractors.map((d) => d.name),
   );
+  if (!options) return null;
   return {
     question: 'This flag belongs to which country?',
     options,

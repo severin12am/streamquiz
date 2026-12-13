@@ -24,23 +24,23 @@ export const privacy = {
     collectTitle: 'Information We Collect',
     collectIntro: 'Depending on how you use the service, we may collect:',
     collectItem1:
-      'Anonymous game data (topics chosen, answers, scores, transcripts during rounds)',
-    collectItem2: 'Device information and usage analytics (non-identifiable)',
+      'Anonymous game data (topics chosen, extracted text excerpts from PDFs you upload to build a quiz, answers, scores, and transcripts during rounds — raw PDF binaries are never uploaded)',
+    collectItem2: 'Device information and anonymous usage analytics (non-identifiable, retained for up to 90 days)',
     collectItem3:
       'Camera and microphone input — only when you enable video or voice mode (processed in real time, not stored as recordings)',
     collectItem4:
       'Speech-to-text transcripts (temporary, used only for answer judging)',
     collectItem5:
-      'If you create a quiz as a host and sign in with Google, we receive your email address and basic profile information from Google for authentication only',
+      'If you create a quiz as a host and sign in with Google, we receive your email address and basic profile information from Google for authentication, quiz quota tracking, and billing receipts',
     collectNote:
-      'Guests can join games without creating an account. Host accounts are used only to create quizzes and manage access to AI features.',
+      'Guests can join games without creating an account. Host accounts are used only to create quizzes, track usage limits, and manage subscriptions.',
 
     useTitle: 'How We Use Your Information',
     useItem1: 'Run real-time synchronized games across devices',
     useItem2: 'Score answers (local matching + optional AI judging)',
-    useItem3: 'Enable optional peer-to-peer video and audio (WebRTC)',
-    useItem4: 'Generate AI questions and help judge voice answers',
-    useItem5: 'Authenticate hosts who sign in with Google',
+    useItem3: 'Enable optional peer-to-peer video and audio (WebRTC, relayed via TURN only when direct connections are blocked)',
+    useItem4: 'Generate AI questions (from topics or uploaded PDF text) and help judge voice answers',
+    useItem5: 'Authenticate hosts who sign in with Google and send subscription/billing emails',
 
     permissionsTitle: 'Permissions Requested',
     permissions:
@@ -49,17 +49,19 @@ export const privacy = {
     thirdPartyTitle: 'Third-Party Services',
     thirdPartyIntro: 'We use trusted third-party services to operate the product:',
     thirdPartyItem1:
-      'Supabase — stores anonymous game state and enables realtime sync',
+      'Supabase — stores anonymous game state, temporary PDF text excerpts for rematches, host authentication/quota records, and realtime sync',
     thirdPartyItem2:
-      'OpenRouter / AI models — temporary processing for question generation and answer judging (inputs are anonymized where possible)',
+      'xAI (Grok) and OpenRouter / OpenAI — temporary AI processing for question generation and voice-answer judging (inputs are anonymized where possible)',
     thirdPartyItem3:
-      'RevenueCat — handles subscriptions for creators (only if you purchase)',
+      'WebRTC TURN relays (self-hosted Coturn and Metered fallback) — relay encrypted video/audio streams only when direct peer-to-peer connections cannot traverse firewalls',
     thirdPartyItem4:
       'Google — sign-in for hosts who choose to authenticate with Google',
     thirdPartyItem5:
-      'Stripe — processes subscription payments for web hosts (only if you subscribe on whosmarter.com); we never see or store your card details',
+      'Stripe (web) and RevenueCat (iOS) — process subscription payments only if you subscribe; we never see or store your card details',
+    thirdPartyItem6:
+      'Resend — delivers transactional subscription and billing notification emails to subscribed hosts',
     thirdPartyNote:
-      'We do not sell your data. Data is retained only as long as needed for the game session and related service operation.',
+      'We do not sell your data. Anonymous telemetry is retained for up to 90 days; host account and billing records are retained while your account or subscription is active or as required by applicable law.',
 
     rightsTitle: 'Your Rights',
     rights:
@@ -88,24 +90,24 @@ export const privacy = {
     collectTitle: 'Какие данные мы собираем',
     collectIntro: 'В зависимости от того, как вы используете сервис, мы можем собирать:',
     collectItem1:
-      'Анонимные игровые данные (выбранные темы, ответы, счёт, расшифровки речи во время раундов)',
+      'Анонимные игровые данные (выбранные темы, извлечённые фрагменты текста из загруженных PDF для создания викторины, ответы, счёт и расшифровки речи во время раундов — сами PDF-файлы на сервер не загружаются)',
     collectItem2:
-      'Информацию об устройстве и аналитику использования (без идентификации личности)',
+      'Информацию об устройстве и анонимную аналитику использования (без идентификации личности, хранится до 90 дней)',
     collectItem3:
       'Данные с камеры и микрофона — только если вы включаете видео или голосовой режим (обрабатываются в реальном времени, записи не сохраняются)',
     collectItem4:
       'Расшифровки речи (временные, используются только для проверки ответов)',
     collectItem5:
-      'Если вы создаёте викторину как ведущий и входите через Google, мы получаем ваш email и базовую информацию профиля от Google только для аутентификации',
+      'Если вы создаёте викторину как ведущий и входите через Google, мы получаем ваш email и базовую информацию профиля от Google для аутентификации, учёта лимитов и писем по подписке',
     collectNote:
-      'Гости могут присоединяться к играм без регистрации. Аккаунт ведущего нужен только для создания викторин и доступа к функциям ИИ.',
+      'Гости могут присоединяться к играм без регистрации. Аккаунт ведущего нужен только для создания викторин, учёта лимитов и управления подпиской.',
 
     useTitle: 'Как мы используем ваши данные',
     useItem1: 'Для синхронизированных игр в реальном времени на разных устройствах',
     useItem2: 'Для подсчёта очков (локальное сопоставление + опциональная проверка ИИ)',
-    useItem3: 'Для опционального видео и аудио между игроками (WebRTC)',
-    useItem4: 'Для генерации вопросов ИИ и проверки голосовых ответов',
-    useItem5: 'Для аутентификации ведущих, которые входят через Google',
+    useItem3: 'Для опционального видео и аудио между игроками (WebRTC, с ретрансляцией через TURN только если прямое соединение заблокировано)',
+    useItem4: 'Для генерации вопросов ИИ (по теме или тексту PDF) и проверки голосовых ответов',
+    useItem5: 'Для аутентификации ведущих через Google и отправки уведомлений о подписке',
 
     permissionsTitle: 'Запрашиваемые разрешения',
     permissions:
@@ -114,17 +116,19 @@ export const privacy = {
     thirdPartyTitle: 'Сторонние сервисы',
     thirdPartyIntro: 'Мы используем надёжные сторонние сервисы для работы продукта:',
     thirdPartyItem1:
-      'Supabase — хранит анонимное состояние игры и обеспечивает синхронизацию в реальном времени',
+      'Supabase — хранит анонимное состояние игры, временные текстовые выдержки PDF для реваншей, записи авторизации/квот и обеспечивает синхронизацию в реальном времени',
     thirdPartyItem2:
-      'OpenRouter / модели ИИ — временная обработка для генерации вопросов и проверки ответов (данные по возможности анонимизируются)',
+      'xAI (Grok) и OpenRouter / OpenAI — временная обработка ИИ для генерации вопросов и проверки ответов (данные по возможности анонимизируются)',
     thirdPartyItem3:
-      'RevenueCat — обрабатывает подписки для создателей (только при покупке)',
+      'TURN-ретрансляторы WebRTC (собственный Coturn и резервный Metered) — передают зашифрованный видео-/аудиопоток, только когда прямое P2P-соединение невозможно',
     thirdPartyItem4:
       'Google — вход для ведущих, которые выбирают аутентификацию через Google',
     thirdPartyItem5:
-      'Stripe — обрабатывает оплату подписок для веб-ведущих (только если вы подписываетесь на whosmarter.com); данные карты мы не видим и не храним',
+      'Stripe (веб) и RevenueCat (iOS) — обрабатывают оплату подписок (только при оформлении подписки); данные карты мы не видим и не храним',
+    thirdPartyItem6:
+      'Resend — отправляет сервисные письма о подписке и оплате подписанным ведущим',
     thirdPartyNote:
-      'Мы не продаём ваши данные. Данные хранятся только столько, сколько нужно для игровой сессии и работы сервиса.',
+      'Мы не продаём ваши данные. Анонимная телеметрия хранится до 90 дней; данные аккаунта и подписки — пока активен аккаунт или подписка, либо в сроки, требуемые законом.',
 
     rightsTitle: 'Ваши права',
     rights:
@@ -153,23 +157,23 @@ export const privacy = {
     collectTitle: 'Información que recopilamos',
     collectIntro: 'Según cómo uses el servicio, podemos recopilar:',
     collectItem1:
-      'Datos anónimos de la partida (temas elegidos, respuestas, puntuaciones, transcripciones durante las rondas)',
-    collectItem2: 'Información del dispositivo y analítica de uso (no identificable)',
+      'Datos anónimos de la partida (temas elegidos, extractos de texto de archivos PDF subidos para crear un concurso, respuestas, puntuaciones y transcripciones durante las rondas; el archivo PDF original nunca se sube)',
+    collectItem2: 'Información del dispositivo y analítica anónima de uso (no identificable, conservada hasta 90 días)',
     collectItem3:
       'Entrada de cámara y micrófono — solo si activas el modo vídeo o voz (procesada en tiempo real, sin guardar grabaciones)',
     collectItem4:
       'Transcripciones de voz a texto (temporales, solo para evaluar respuestas)',
     collectItem5:
-      'Si creas un concurso como anfitrión e inicias sesión con Google, recibimos tu correo electrónico e información básica del perfil de Google solo para autenticación',
+      'Si creas un concurso como anfitrión e inicias sesión con Google, recibimos tu correo electrónico e información básica del perfil de Google para autenticación, control de cuota y avisos de facturación',
     collectNote:
-      'Los invitados pueden unirse sin crear una cuenta. La cuenta de anfitrión solo se usa para crear concursos y acceder a funciones de IA.',
+      'Los invitados pueden unirse sin crear una cuenta. La cuenta de anfitrión solo se usa para crear concursos, gestionar límites de uso y suscripciones.',
 
     useTitle: 'Cómo usamos tu información',
     useItem1: 'Ejecutar partidas sincronizadas en tiempo real entre dispositivos',
     useItem2: 'Puntuar respuestas (coincidencia local + evaluación opcional con IA)',
-    useItem3: 'Habilitar vídeo y audio entre pares opcional (WebRTC)',
-    useItem4: 'Generar preguntas con IA y ayudar a evaluar respuestas de voz',
-    useItem5: 'Autenticar anfitriones que inician sesión con Google',
+    useItem3: 'Habilitar vídeo y audio entre pares opcional (WebRTC, retransmitido por TURN solo si la conexión directa está bloqueada)',
+    useItem4: 'Generar preguntas con IA (de temas o texto de PDF) y ayudar a evaluar respuestas de voz',
+    useItem5: 'Autenticar anfitriones con Google y enviar correos transaccionales de suscripción',
 
     permissionsTitle: 'Permisos solicitados',
     permissions:
@@ -178,17 +182,19 @@ export const privacy = {
     thirdPartyTitle: 'Servicios de terceros',
     thirdPartyIntro: 'Usamos servicios de terceros de confianza para operar el producto:',
     thirdPartyItem1:
-      'Supabase — almacena el estado anónimo del juego y permite sincronización en tiempo real',
+      'Supabase — almacena el estado anónimo del juego, extractos temporales de PDF para revanchas, registros de cuenta/cuota y sincronización en tiempo real',
     thirdPartyItem2:
-      'OpenRouter / modelos de IA — procesamiento temporal para generar preguntas y evaluar respuestas (entradas anonimizadas cuando es posible)',
+      'xAI (Grok) y OpenRouter / OpenAI — procesamiento temporal de IA para generar preguntas y evaluar respuestas (entradas anonimizadas cuando es posible)',
     thirdPartyItem3:
-      'RevenueCat — gestiona suscripciones para creadores (solo si compras)',
+      'Servidores TURN de WebRTC (Coturn propio y respaldo de Metered) — retransmiten vídeo/audio cifrado solo cuando las conexiones directas están bloqueadas',
     thirdPartyItem4:
       'Google — inicio de sesión para anfitriones que eligen autenticarse con Google',
     thirdPartyItem5:
-      'Stripe — procesa los pagos de suscripción de los anfitriones web (solo si te suscribes en whosmarter.com); nunca vemos ni almacenamos los datos de tu tarjeta',
+      'Stripe (web) y RevenueCat (iOS) — procesan pagos de suscripción solo si te suscribes; nunca vemos ni almacenamos los datos de tu tarjeta',
+    thirdPartyItem6:
+      'Resend — envía correos electrónicos transaccionales sobre suscripciones y facturación a los anfitriones suscritos',
     thirdPartyNote:
-      'No vendemos tus datos. Los datos se conservan solo el tiempo necesario para la sesión de juego y el funcionamiento del servicio.',
+      'No vendemos tus datos. La telemetría anónima se conserva hasta 90 días; los datos de cuenta y facturación se conservan mientras tu cuenta o suscripción estén activas o según exija la ley.',
 
     rightsTitle: 'Tus derechos',
     rights:
@@ -217,24 +223,24 @@ export const privacy = {
     collectTitle: 'Informations que nous collectons',
     collectIntro: 'Selon votre utilisation du service, nous pouvons collecter :',
     collectItem1:
-      'Des données de jeu anonymes (sujets choisis, réponses, scores, transcriptions pendant les manches)',
+      'Des données de jeu anonymes (sujets choisis, extraits de texte de PDF importés pour créer un quiz, réponses, scores et transcriptions pendant les manches ; le fichier PDF binaire n’est jamais envoyé)',
     collectItem2:
-      'Des informations sur l’appareil et des analyses d’utilisation (non identifiables)',
+      'Des informations sur l’appareil et des analyses d’utilisation anonymes (non identifiables, conservées jusqu’à 90 jours)',
     collectItem3:
       'Des entrées caméra et micro — uniquement si vous activez le mode vidéo ou vocal (traitées en temps réel, sans enregistrement stocké)',
     collectItem4:
       'Des transcriptions voix-texte (temporaires, utilisées uniquement pour juger les réponses)',
     collectItem5:
-      'Si vous créez un quiz en tant qu’hôte et vous connectez avec Google, nous recevons votre adresse e-mail et des informations de profil de base de Google uniquement pour l’authentification',
+      'Si vous créez un quiz en tant qu’hôte et vous connectez avec Google, nous recevons votre adresse e-mail et des informations de profil de base de Google pour l’authentification, le suivi des quotas et les e-mails de facturation',
     collectNote:
-      'Les invités peuvent rejoindre sans créer de compte. Le compte hôte sert uniquement à créer des quiz et accéder aux fonctionnalités IA.',
+      'Les invités peuvent rejoindre sans créer de compte. Le compte hôte sert uniquement à créer des quiz, gérer les quotas et les abonnements.',
 
     useTitle: 'Comment nous utilisons vos informations',
     useItem1: 'Faire fonctionner des parties synchronisées en temps réel entre appareils',
     useItem2: 'Attribuer les scores (correspondance locale + jugement IA optionnel)',
-    useItem3: 'Activer la vidéo et l’audio peer-to-peer optionnels (WebRTC)',
-    useItem4: 'Générer des questions IA et aider à juger les réponses vocales',
-    useItem5: 'Authentifier les hôtes qui se connectent avec Google',
+    useItem3: 'Activer la vidéo et l’audio peer-to-peer optionnels (WebRTC, relayés via TURN uniquement si la connexion directe est bloquée)',
+    useItem4: 'Générer des questions IA (depuis des sujets ou du texte PDF) et aider à juger les réponses vocales',
+    useItem5: 'Authentifier les hôtes via Google et envoyer des e-mails transactionnels de facturation',
 
     permissionsTitle: 'Autorisations demandées',
     permissions:
@@ -244,17 +250,19 @@ export const privacy = {
     thirdPartyIntro:
       'Nous utilisons des services tiers de confiance pour faire fonctionner le produit :',
     thirdPartyItem1:
-      'Supabase — stocke l’état anonyme du jeu et permet la synchronisation en temps réel',
+      'Supabase — stocke l’état anonyme du jeu, les extraits temporaires de PDF pour les revanches, les données de compte/quota et la synchronisation en temps réel',
     thirdPartyItem2:
-      'OpenRouter / modèles IA — traitement temporaire pour la génération de questions et le jugement des réponses (entrées anonymisées lorsque possible)',
+      'xAI (Grok) et OpenRouter / OpenAI — traitement IA temporaire pour la génération de questions et le jugement des réponses (entrées anonymisées lorsque possible)',
     thirdPartyItem3:
-      'RevenueCat — gère les abonnements pour les créateurs (uniquement en cas d’achat)',
+      'Relais TURN WebRTC (Coturn auto-hébergé et secours Metered) — relayent les flux audio/vidéo chiffrés uniquement lorsque les connexions directes sont bloquées',
     thirdPartyItem4:
       'Google — connexion pour les hôtes qui choisissent l’authentification Google',
     thirdPartyItem5:
-      'Stripe — traite les paiements d’abonnement des hôtes web (uniquement si vous vous abonnez sur whosmarter.com) ; nous ne voyons ni ne stockons jamais vos données de carte',
+      'Stripe (web) et RevenueCat (iOS) — traitent les paiements d’abonnement uniquement si vous vous abonnez ; nous ne voyons ni ne stockons jamais vos données de carte',
+    thirdPartyItem6:
+      'Resend — envoie les e-mails transactionnels liés aux abonnements et à la facturation aux hôtes abonnés',
     thirdPartyNote:
-      'Nous ne vendons pas vos données. Les données ne sont conservées que le temps nécessaire à la session de jeu et au fonctionnement du service.',
+      'Nous ne vendons pas vos données. La télémétrie anonyme est conservée jusqu’à 90 jours ; les données de compte et de facturation sont conservées tant que votre compte ou abonnement est actif ou selon la loi.',
 
     rightsTitle: 'Vos droits',
     rights:
@@ -283,23 +291,23 @@ export const privacy = {
     collectTitle: 'Welche Informationen wir erfassen',
     collectIntro: 'Je nach Nutzung des Dienstes können wir Folgendes erfassen:',
     collectItem1:
-      'Anonyme Spieldaten (gewählte Themen, Antworten, Punkte, Transkripte während der Runden)',
-    collectItem2: 'Geräteinformationen und Nutzungsanalysen (nicht identifizierbar)',
+      'Anonyme Spieldaten (gewählte Themen, extrahierte Textauszüge aus hochgeladenen PDFs für Quizze, Antworten, Punkte und Transkripte während der Runden — die eigentliche PDF-Datei wird nie hochgeladen)',
+    collectItem2: 'Geräteinformationen und anonyme Nutzungsanalysen (nicht identifizierbar, bis zu 90 Tage gespeichert)',
     collectItem3:
       'Kamera- und Mikrofoneingaben — nur wenn Sie Video- oder Sprachmodus aktivieren (Echtzeitverarbeitung, keine gespeicherten Aufnahmen)',
     collectItem4:
       'Sprache-zu-Text-Transkripte (temporär, nur zur Antwortbewertung)',
     collectItem5:
-      'Wenn Sie als Gastgeber ein Quiz erstellen und sich mit Google anmelden, erhalten wir Ihre E-Mail-Adresse und grundlegende Profilinformationen von Google nur zur Authentifizierung',
+      'Wenn Sie als Gastgeber ein Quiz erstellen und sich mit Google anmelden, erhalten wir Ihre E-Mail-Adresse und grundlegende Profilinformationen von Google zur Authentifizierung, Kontingentverwaltung und für Abrechnungs-E-Mails',
     collectNote:
-      'Gäste können ohne Konto beitreten. Das Gastgeberkonto dient nur zum Erstellen von Quiz und zum Zugriff auf KI-Funktionen.',
+      'Gäste können ohne Konto beitreten. Das Gastgeberkonto dient nur zum Erstellen von Quizzen, zur Kontingentverwaltung und für Abonnements.',
 
     useTitle: 'Wie wir Ihre Informationen nutzen',
     useItem1: 'Echtzeit-synchronisierte Spiele über Geräte hinweg betreiben',
     useItem2: 'Antworten bewerten (lokaler Abgleich + optionale KI-Bewertung)',
-    useItem3: 'Optionales Peer-to-Peer-Video und -Audio aktivieren (WebRTC)',
-    useItem4: 'KI-Fragen generieren und Sprachantworten bewerten',
-    useItem5: 'Gastgeber authentifizieren, die sich mit Google anmelden',
+    useItem3: 'Optionales Peer-to-Peer-Video und -Audio aktivieren (WebRTC, Weiterleitung über TURN nur bei blockierten Direktverbindungen)',
+    useItem4: 'KI-Fragen generieren (aus Themen oder PDF-Text) und Sprachantworten bewerten',
+    useItem5: 'Gastgeber über Google authentifizieren und transaktionale Abo-E-Mails senden',
 
     permissionsTitle: 'Angeforderte Berechtigungen',
     permissions:
@@ -309,17 +317,19 @@ export const privacy = {
     thirdPartyIntro:
       'Wir nutzen vertrauenswürdige Drittanbieter-Dienste zum Betrieb des Produkts:',
     thirdPartyItem1:
-      'Supabase — speichert anonymen Spielstatus und ermöglicht Echtzeit-Sync',
+      'Supabase — speichert anonymen Spielstatus, temporäre PDF-Textauszüge für Revanchen, Konto-/Kontingentdaten und Echtzeit-Sync',
     thirdPartyItem2:
-      'OpenRouter / KI-Modelle — temporäre Verarbeitung für Fragenerstellung und Antwortbewertung (Eingaben werden nach Möglichkeit anonymisiert)',
+      'xAI (Grok) und OpenRouter / OpenAI — temporäre KI-Verarbeitung für Fragenerstellung und Antwortbewertung (Eingaben werden nach Möglichkeit anonymisiert)',
     thirdPartyItem3:
-      'RevenueCat — verwaltet Abonnements für Ersteller (nur bei Kauf)',
+      'WebRTC-TURN-Relays (selbst gehostetes Coturn und Metered-Fallback) — leiten verschlüsselte Video-/Audioströme nur weiter, wenn direkte Verbindungen durch Firewalls blockiert sind',
     thirdPartyItem4:
       'Google — Anmeldung für Gastgeber, die sich mit Google authentifizieren',
     thirdPartyItem5:
-      'Stripe — verarbeitet Abonnementzahlungen für Web-Gastgeber (nur bei einem Abo auf whosmarter.com); wir sehen oder speichern deine Kartendaten nie',
+      'Stripe (Web) und RevenueCat (iOS) — verarbeiten Abonnementzahlungen nur bei einem Abo; wir sehen oder speichern Ihre Kartendaten nie',
+    thirdPartyItem6:
+      'Resend — versendet transaktionale Abonnement- und Abrechnungs-E-Mails an abonnierte Gastgeber',
     thirdPartyNote:
-      'Wir verkaufen Ihre Daten nicht. Daten werden nur so lange aufbewahrt, wie es für die Spielsitzung und den Betrieb des Dienstes erforderlich ist.',
+      'Wir verkaufen Ihre Daten nicht. Anonyme Telemetrie wird bis zu 90 Tage gespeichert; Konto- und Abrechnungsdaten bleiben gespeichert, solange Konto oder Abo aktiv sind oder gesetzliche Pflichten bestehen.',
 
     rightsTitle: 'Ihre Rechte',
     rights:
@@ -348,22 +358,22 @@ export const privacy = {
     collectTitle: '収集する情報',
     collectIntro: 'サービスの利用方法に応じて、以下を収集する場合があります：',
     collectItem1:
-      '匿名のゲームデータ（選択したトピック、回答、スコア、ラウンド中の文字起こし）',
-    collectItem2: 'デバイス情報および利用状況の分析（個人を特定しない）',
+      '匿名のゲームデータ（選択したトピック、クイズ作成用にアップロードした PDF から抽出したテキスト抜粋、回答、スコア、ラウンド中の文字起こし — PDF ファイル自体は送信されません）',
+    collectItem2: 'デバイス情報および匿名の利用状況分析（個人を特定しない、最大90日間保持）',
     collectItem3:
       'カメラとマイクの入力 — ビデオまたは音声モードを有効にした場合のみ（リアルタイム処理、録画は保存しません）',
     collectItem4: '音声テキスト変換の文字起こし（一時的、回答判定のみに使用）',
     collectItem5:
-      'ホストとしてクイズを作成し Google でサインインする場合、認証目的のみ Google からメールアドレスと基本的なプロフィール情報を受け取ります',
+      'ホストとしてクイズを作成し Google でサインインする場合、認証・利用枠管理・請求通知のために Google からメールアドレスと基本的なプロフィール情報を受け取ります',
     collectNote:
-      'ゲストはアカウント作成なしで参加できます。ホストアカウントは、クイズ作成と AI 機能へのアクセスのみに使用されます。',
+      'ゲストはアカウント作成なしで参加できます。ホストアカウントは、クイズ作成、利用上限の管理、サブスクリプション管理のみに使用されます。',
 
     useTitle: '情報の利用目的',
     useItem1: 'デバイス間でリアルタイムに同期されたゲームを実行するため',
     useItem2: '回答を採点するため（ローカル照合 + 任意の AI 判定）',
-    useItem3: '任意のピアツーピア映像・音声（WebRTC）を有効にするため',
-    useItem4: 'AI 問題を生成し、音声回答の判定を支援するため',
-    useItem5: 'Google でサインインするホストを認証するため',
+    useItem3: '任意のピアツーピア映像・音声（WebRTC、直接接続が制限される場合のみ TURN 中継）を有効にするため',
+    useItem4: 'トピックや PDF テキストから AI 問題を生成し、音声回答の判定を支援するため',
+    useItem5: 'Google でサインインするホストを認証し、サブスクリプション関連メールを送信するため',
 
     permissionsTitle: '要求する権限',
     permissions:
@@ -371,16 +381,18 @@ export const privacy = {
 
     thirdPartyTitle: '第三者サービス',
     thirdPartyIntro: '当社は製品運営のために信頼できる第三者サービスを利用します：',
-    thirdPartyItem1: 'Supabase — 匿名のゲーム状態を保存し、リアルタイム同期を提供',
+    thirdPartyItem1: 'Supabase — 匿名のゲーム状態、再戦用の一時的な PDF テキスト抜粋、ホスト認証・利用枠記録、リアルタイム同期を提供',
     thirdPartyItem2:
-      'OpenRouter / AI モデル — 問題生成と回答判定の一時処理（可能な限り入力を匿名化）',
+      'xAI（Grok）および OpenRouter / OpenAI — 問題生成と回答判定の一時的な AI 処理（可能な限り入力を匿名化）',
     thirdPartyItem3:
-      'RevenueCat — クリエイター向けサブスクリプションの処理（購入時のみ）',
+      'WebRTC TURN リレー（自社運用の Coturn およびバックアップの Metered） — 直接 P2P 接続ができない場合のみ暗号化された映像・音声を中継',
     thirdPartyItem4: 'Google — Google 認証を選択するホストのサインイン',
     thirdPartyItem5:
-      'Stripe — ウェブホストのサブスクリプション決済を処理（whosmarter.comで登録した場合のみ）。カード情報を当社が見たり保存したりすることはありません',
+      'Stripe（Web）および RevenueCat（iOS） — 購入時のサブスクリプション決済を処理。カード情報を当社が見たり保存したりすることはありません',
+    thirdPartyItem6:
+      'Resend — 有料登録ホストへのサブスクリプション・請求関連の取引メールを送信',
     thirdPartyNote:
-      '当社はお客様のデータを販売しません。データはゲームセッションおよびサービス運営に必要な期間のみ保持します。',
+      '当社はお客様のデータを販売しません。匿名テレメトリは最大90日間保持され、ホストのアカウント・請求記録はアカウントやサブスクリプションが有効な間または法令上必要な期間保持されます。',
 
     rightsTitle: 'お客様の権利',
     rights:
@@ -409,23 +421,23 @@ export const privacy = {
     collectTitle: 'المعلومات التي نجمعها',
     collectIntro: 'بحسب طريقة استخدامك للخدمة، قد نجمع:',
     collectItem1:
-      'بيانات لعب مجهولة (المواضيع المختارة، الإجابات، النقاط، النصوص أثناء الجولات)',
-    collectItem2: 'معلومات الجهاز وتحليلات الاستخدام (غير قابلة للتعريف)',
+      'بيانات لعب مجهولة (المواضيع المختارة، مقتطفات النص المستخرجة من ملفات PDF التي ترفعها لإنشاء مسابقة، الإجابات، النقاط والنصوص أثناء الجولات — ولا يُرفع ملف PDF الأصلي أبدًا)',
+    collectItem2: 'معلومات الجهاز وتحليلات استخدام مجهولة (غير قابلة للتعريف، تُحفظ لمدة تصل إلى 90 يومًا)',
     collectItem3:
       'مدخلات الكاميرا والميكروفون — فقط عند تفعيل وضع الفيديو أو الصوت (تُعالَج في الوقت الفعلي دون حفظ تسجيلات)',
     collectItem4:
       'نصوص تحويل الكلام إلى نص (مؤقتة، تُستخدم فقط للتحقق من الإجابات)',
     collectItem5:
-      'إذا أنشأت مسابقة كمضيف وسجّلت الدخول عبر Google، نتلقى بريدك الإلكتروني ومعلومات الملف الأساسية من Google لأغراض المصادقة فقط',
+      'إذا أنشأت مسابقة كمضيف وسجّلت الدخول عبر Google، نتلقى بريدك الإلكتروني ومعلومات الملف الأساسية من Google لأغراض المصادقة ومتابعة الحصة وإشعارات الفوترة',
     collectNote:
-      'يمكن للضيوف الانضمام دون إنشاء حساب. يُستخدم حساب المضيف فقط لإنشاء المسابقات والوصول إلى ميزات الذكاء الاصطناعي.',
+      'يمكن للضيوف الانضمام دون إنشاء حساب. يُستخدم حساب المضيف فقط لإنشاء المسابقات ومتابعة حدود الاستخدام وإدارة الاشتراكات.',
 
     useTitle: 'كيف نستخدم معلوماتك',
     useItem1: 'تشغيل ألعاب متزامنة في الوقت الفعلي عبر الأجهزة',
     useItem2: 'تسجيل النقاط (مطابقة محلية + تحكيم اختياري بالذكاء الاصطناعي)',
-    useItem3: 'تمكين الفيديو والصوت بين الأقران (WebRTC) اختياريًا',
-    useItem4: 'إنشاء أسئلة بالذكاء الاصطناعي والمساعدة في تحكيم الإجابات الصوتية',
-    useItem5: 'مصادقة المضيفين الذين يسجلون الدخول عبر Google',
+    useItem3: 'تمكين الفيديو والصوت بين الأقران (WebRTC) اختياريًا، مع التمرير عبر خوادم TURN فقط عند حظر الاتصال المباشر',
+    useItem4: 'إنشاء أسئلة بالذكاء الاصطناعي (من المواضيع أو نص PDF) والمساعدة في تحكيم الإجابات الصوتية',
+    useItem5: 'مصادقة المضيفين الذين يسجلون الدخول عبر Google وإرسال رسائل البريد الإلكتروني الخاصة بالاشتراك',
 
     permissionsTitle: 'الأذونات المطلوبة',
     permissions:
@@ -434,16 +446,19 @@ export const privacy = {
     thirdPartyTitle: 'خدمات الطرف الثالث',
     thirdPartyIntro: 'نستخدم خدمات طرف ثالث موثوقة لتشغيل المنتج:',
     thirdPartyItem1:
-      'Supabase — يخزّن حالة اللعب المجهولة ويمكّن المزامنة في الوقت الفعلي',
+      'Supabase — يخزّن حالة اللعب المجهولة ومقتطفات PDF المؤقتة لإعادة اللعب وسجلات الحساب والحصة، ويمكّن المزامنة في الوقت الفعلي',
     thirdPartyItem2:
-      'OpenRouter / نماذج الذكاء الاصطناعي — معالجة مؤقتة لإنشاء الأسئلة وتحكيم الإجابات (إخفاء الهوية حيثما أمكن)',
-    thirdPartyItem3: 'RevenueCat — يدير الاشتراكات للمنشئين (فقط عند الشراء)',
+      'xAI (Grok) وOpenRouter / OpenAI — معالجة مؤقتة بالذكاء الاصطناعي لإنشاء الأسئلة وتحكيم الإجابات (مع إخفاء الهوية حيثما أمكن)',
+    thirdPartyItem3:
+      'خوادم ترحيل WebRTC TURN (خادم Coturn الخاص بنا وخدمة Metered الاحتياطية) — ترحّل بث الفيديو والصوت المشفّر فقط عندما تمنع الجدران النارية الاتصال المباشر',
     thirdPartyItem4:
       'Google — تسجيل الدخول للمضيفين الذين يختارون المصادقة عبر Google',
     thirdPartyItem5:
-      'Stripe — يعالج دفعات الاشتراك للمضيفين على الويب (فقط إذا اشتركت على whosmarter.com)؛ لا نرى أو نخزن بيانات بطاقتك أبدًا',
+      'Stripe (الويب) وRevenueCat (iOS) — يعالجان دفعات الاشتراك فقط عند الاشتراك؛ لا نرى أو نخزن بيانات بطاقتك أبدًا',
+    thirdPartyItem6:
+      'Resend — يرسل رسائل البريد الإلكتروني الخدمية المتعلقة بالاشتراك والفوترة إلى المضيفين المشتركين',
     thirdPartyNote:
-      'لا نبيع بياناتك. تُحفظ البيانات فقط طالما كان ذلك ضروريًا لجلسة اللعب وتشغيل الخدمة.',
+      'لا نبيع بياناتك. تُحفظ بيانات القياس المجهولة لمدة تصل إلى 90 يومًا، وتُحفظ سجلات الحساب والفوترة ما دام الحساب أو الاشتراك نشطًا أو وفق ما يقتضيه القانون.',
 
     rightsTitle: 'حقوقك',
     rights:

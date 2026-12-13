@@ -5,6 +5,7 @@
 
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import { FREE_TRIAL_CREATES } from '@/lib/billing-plans';
+import { tierFromSubscription, type WebSubscriptionRow } from '@/lib/web-subscriptions';
 import {
   moduleHitsFromPackets,
   telemetryRowsToPackets,
@@ -181,8 +182,12 @@ const PAGE = 1000;
 export async function buildTelemetryDashboardStats(
   rangeDays: DashboardRangeDays,
 ): Promise<TelemetryDashboardStats> {
-  const rangeStartMs = Date.now() - rangeDays * 24 * 60 * 60 * 1000;
-  const since = new Date(rangeStartMs).toISOString();
+  // Align rangeStart to UTC midnight of (today - (rangeDays - 1)) so KPI totals
+  // and daily UTC bucket charts cover the exact same time window.
+  const startDay = startOfUtcDay(new Date());
+  startDay.setUTCDate(startDay.getUTCDate() - (rangeDays - 1));
+  const rangeStartMs = startDay.getTime();
+  const since = startDay.toISOString();
   const [rows, accounts] = await Promise.all([
     fetchTelemetryRows(since),
     fetchAccountStats(since),
@@ -201,8 +206,12 @@ export async function buildTelemetryDashboardStats(
   const createFailedRows = rows.filter((r) => r.event === 'create_failed');
   const mediaRows = rows.filter((r) => r.event === 'media_permission');
 
+  const uniqueCreates = uniqueByGameRef(creates);
+  const uniqueFinishes = uniqueByGameRef(finishes);
   const finishRatePct =
-    creates.length > 0 ? Math.round((finishes.length / creates.length) * 1000) / 10 : null;
+    uniqueCreates.length > 0
+      ? Math.round((uniqueFinishes.length / uniqueCreates.length) * 1000) / 10
+      : null;
 
   let p2p = 0;
   let relay = 0;
@@ -215,7 +224,11 @@ export async function buildTelemetryDashboardStats(
     approxMediaBytes += (r.bytes_sent_total ?? 0) + (r.bytes_recv_total ?? 0);
   }
 
+  // Healthy coturn/stun paths are sampled at 15% while metered is logged at 100%;
+  // weight estimated volume so relayPool percentages aren't skewed 6.67x toward metered.
+  const HEALTHY_SAMPLE_RATE = 0.15;
   const poolCounts = new Map<string, number>();
+  const poolEstimated = new Map<string, number>();
   let meteredIceSamples = 0;
   let coturnIceSamples = 0;
   for (const r of ice) {
@@ -224,18 +237,28 @@ export async function buildTelemetryDashboardStats(
       (typeof r.meta?.relay_pool === 'string' ? r.meta.relay_pool : null) ||
       'unknown';
     poolCounts.set(pool, (poolCounts.get(pool) ?? 0) + 1);
+    const weight = pool === 'metered' ? 1 : 1 / HEALTHY_SAMPLE_RATE;
+    poolEstimated.set(pool, (poolEstimated.get(pool) ?? 0) + weight);
     if (pool === 'metered') meteredIceSamples += 1;
     if (pool === 'coturn') coturnIceSamples += 1;
   }
 
-  const relayPool = toPctList(
-    [...poolCounts.entries()].map(([pool, samples]) => ({ pool, samples })),
-    'samples',
-  ).map((x) => ({ pool: x.pool, samples: x.samples, pct: x.pct }));
+  const totalEstimatedIce = [...poolEstimated.values()].reduce((s, n) => s + n, 0) || 1;
+  const relayPool = [...poolCounts.entries()]
+    .map(([pool, samples]) => ({
+      pool,
+      samples,
+      pct: Math.round(((poolEstimated.get(pool) ?? 0) / totalEstimatedIce) * 1000) / 10,
+    }))
+    .sort((a, b) => b.pct - a.pct);
 
   // Healthy coturn path is sampled at ~15%; Metered always logged.
   const estimatedCoturnIceCalls =
-    coturnIceSamples > 0 ? Math.round(coturnIceSamples / 0.15) : coturnIceSamples === 0 && ice.length === 0 ? null : 0;
+    coturnIceSamples > 0
+      ? Math.round(coturnIceSamples / HEALTHY_SAMPLE_RATE)
+      : coturnIceSamples === 0 && ice.length === 0
+        ? null
+        : 0;
 
   const pairTotal = p2p + relay + failed;
   const packets = telemetryRowsToPackets(rows, rangeStartMs, Date.now());
@@ -329,7 +352,7 @@ function readCoturnCostConfig() {
   };
 }
 
-function buildCoturnCostEstimate(args: {
+export function buildCoturnCostEstimate(args: {
   rangeDays: number;
   approxMediaBytes: number;
   relayPairs: number;
@@ -348,7 +371,9 @@ function buildCoturnCostEstimate(args: {
     Math.round(((estimatedEgressBytesInRange / days) * 30) / (1024 ** 3) * 1000) / 1000;
   const includedGb = includedTb * 1024;
   const overageGb = Math.max(0, projectedMonthlyEgressGb - includedGb);
-  const projectedMonthlyOverageEur = Math.round(overageGb * overageEurPerTb * 100) / 100;
+  // overageEurPerTb is EUR per TB — divide overageGb by 1024 to convert GiB → TiB.
+  const overageTb = overageGb / 1024;
+  const projectedMonthlyOverageEur = Math.round(overageTb * overageEurPerTb * 100) / 100;
   const projectedMonthlyTotalEur =
     Math.round((vpsMonthlyEur + projectedMonthlyOverageEur) * 100) / 100;
   const projectedIncludedPct =
@@ -379,13 +404,15 @@ async function fetchTelemetryRows(sinceIso: string): Promise<RawRow[]> {
 
   for (;;) {
     const to = from + PAGE - 1;
+    // Order DESC (with id tie-breaker) so hitting the 50k cap retains the NEWEST events.
     const { data, error } = await admin
       .from('telemetry_events')
       .select(
-        'event,created_at,game_ref,platform,locale,difficulty,game_mode,mc_mode,cameras_on,num_questions,player_count,is_public,status,webrtc_pairs_total,webrtc_pairs_p2p,webrtc_pairs_relay,webrtc_pairs_failed,relay_provider,bytes_sent_total,bytes_recv_total,cameras_enabled_mesh,meta',
+        'id,event,created_at,game_ref,platform,locale,difficulty,game_mode,mc_mode,cameras_on,num_questions,player_count,is_public,status,webrtc_pairs_total,webrtc_pairs_p2p,webrtc_pairs_relay,webrtc_pairs_failed,relay_provider,bytes_sent_total,bytes_recv_total,cameras_enabled_mesh,meta',
       )
       .gte('created_at', sinceIso)
-      .order('created_at', { ascending: true })
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
       .range(from, to);
 
     if (error) {
@@ -399,7 +426,7 @@ async function fetchTelemetryRows(sinceIso: string): Promise<RawRow[]> {
     if (out.length >= 50_000) break;
   }
 
-  return out;
+  return out.reverse();
 }
 
 function platformSlices(rows: RawRow[]): PlatformSlice[] {
@@ -476,19 +503,6 @@ function startOfUtcDay(d: Date): Date {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
 }
 
-function toPctList<T extends Record<string, unknown>>(
-  items: T[],
-  countKey: keyof T,
-): (T & { pct: number })[] {
-  const total = items.reduce((s, x) => s + Number(x[countKey] ?? 0), 0) || 1;
-  return items
-    .map((x) => ({
-      ...x,
-      pct: Math.round((Number(x[countKey] ?? 0) / total) * 1000) / 10,
-    }))
-    .sort((a, b) => Number(b[countKey] ?? 0) - Number(a[countKey] ?? 0));
-}
-
 function buildTraffic(pageHits: RawRow[], rangeDays: number): TrafficStats {
   type DayRow = {
     day: string;
@@ -509,12 +523,14 @@ function buildTraffic(pageHits: RawRow[], rangeDays: number): TrafficStats {
   const index = new Map(byDay.map((d, i) => [d.day, i]));
   const totals = emptyCounts();
 
+  const validHits: RawRow[] = [];
   for (const r of pageHits) {
     const path =
       r.status === 'home' || r.status === 'upgrade' || r.status === 'game' || r.status === 'legal'
         ? r.status
         : null;
     if (!path) continue;
+    validHits.push(r);
     totals[path] += 1;
     totals.total += 1;
     const i = index.get(r.created_at.slice(0, 10));
@@ -523,9 +539,18 @@ function buildTraffic(pageHits: RawRow[], rangeDays: number): TrafficStats {
     byDay[i].total += 1;
   }
 
+  const byPlatform: PlatformCounts = { web: 0, ios: 0, unknown: 0, total: 0 };
+  for (const r of validHits) {
+    const p = (r.platform || 'unknown').toLowerCase();
+    if (p === 'web') byPlatform.web += 1;
+    else if (p === 'ios') byPlatform.ios += 1;
+    else byPlatform.unknown += 1;
+    byPlatform.total += 1;
+  }
+
   return {
     ...totals,
-    byPlatform: countsOf(pageHits),
+    byPlatform,
     byDay,
   };
 }
@@ -547,7 +572,7 @@ async function fetchAccountStats(sinceIso: string): Promise<AccountStats> {
 
     let signupsTotal = 0;
     let signupsInRange = 0;
-    for (let page = 1; page <= 20; page++) {
+    for (let page = 1; page <= 50; page++) {
       const { data, error } = await admin.auth.admin.listUsers({ page, perPage: 200 });
       if (error) break;
       const list = data?.users ?? [];
@@ -559,33 +584,47 @@ async function fetchAccountStats(sinceIso: string): Promise<AccountStats> {
       if (list.length < 200) break;
     }
 
-    const { data: quotas } = await admin
-      .from('creator_quota')
-      .select('quota_key,free_used,monthly_used');
+    // Paginate creator_quota beyond PostgREST's 1,000-row ceiling
     let webHosts = 0;
     let iosQuotaKeys = 0;
     let returningHosts = 0;
     let trialExhausted = 0;
-    for (const q of quotas ?? []) {
-      const key = String((q as { quota_key: string }).quota_key ?? '');
-      const freeUsed = Number((q as { free_used: number }).free_used ?? 0);
-      const monthlyUsed = Number((q as { monthly_used: number }).monthly_used ?? 0);
-      const isWeb = key.startsWith('web:');
-      if (isWeb) webHosts += 1;
-      else iosQuotaKeys += 1;
-      if (freeUsed + monthlyUsed >= 2) returningHosts += 1;
-      if (isWeb && freeUsed >= FREE_TRIAL_CREATES) trialExhausted += 1;
+    for (let from = 0; from < 50_000; from += PAGE) {
+      const { data: quotas, error: qErr } = await admin
+        .from('creator_quota')
+        .select('quota_key,free_used,monthly_used')
+        .order('quota_key', { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (qErr || !quotas || quotas.length === 0) break;
+      for (const q of quotas) {
+        const key = String((q as { quota_key: string }).quota_key ?? '');
+        const freeUsed = Number((q as { free_used: number }).free_used ?? 0);
+        const monthlyUsed = Number((q as { monthly_used: number }).monthly_used ?? 0);
+        const isWeb = key.startsWith('web:');
+        if (isWeb) webHosts += 1;
+        else iosQuotaKeys += 1;
+        if (freeUsed + monthlyUsed >= 2) returningHosts += 1;
+        if (isWeb && freeUsed >= FREE_TRIAL_CREATES) trialExhausted += 1;
+      }
+      if (quotas.length < PAGE) break;
     }
 
-    const { data: subs } = await admin.from('web_subscriptions').select('tier,status');
+    // Paginate web_subscriptions and evaluate active entitlement using current_period_end
     let paidActive = 0;
     let paidCanceled = 0;
-    for (const s of subs ?? []) {
-      const tier = String((s as { tier: string }).tier ?? '');
-      const status = String((s as { status: string }).status ?? '');
-      if (tier !== 'basic' && tier !== 'premium') continue;
-      if (status === 'active' || status === 'trialing' || status === 'past_due') paidActive += 1;
-      if (status === 'canceled' || status === 'cancelled') paidCanceled += 1;
+    for (let from = 0; from < 50_000; from += PAGE) {
+      const { data: subs, error: sErr } = await admin
+        .from('web_subscriptions')
+        .select('user_id,stripe_customer_id,stripe_subscription_id,tier,status,current_period_end')
+        .order('user_id', { ascending: true })
+        .range(from, from + PAGE - 1);
+      if (sErr || !subs || subs.length === 0) break;
+      for (const s of subs as WebSubscriptionRow[]) {
+        if (s.tier !== 'basic' && s.tier !== 'premium') continue;
+        if (tierFromSubscription(s) !== 'free') paidActive += 1;
+        else if (s.status === 'canceled' || s.status === 'cancelled') paidCanceled += 1;
+      }
+      if (subs.length < PAGE) break;
     }
 
     return {
@@ -629,10 +668,18 @@ function countsOf(rows: RawRow[]): PlatformCounts {
 }
 
 function seatsOf(rows: RawRow[]): number {
-  let seats = 0;
-  for (const r of uniqueByGameRef(rows)) {
-    if (r.player_count && r.player_count > 0) seats += r.player_count;
+  // Keep the MAX player_count seen per game_ref so 3–6 player rooms where
+  // multiple player_joined events fired aren't undercounted at 2 seats.
+  const maxPerGame = new Map<string, number>();
+  let anon = 0;
+  for (const r of rows) {
+    if (!r.player_count || r.player_count <= 0) continue;
+    const key = r.game_ref || `__anon_${anon++}`;
+    const prev = maxPerGame.get(key) ?? 0;
+    if (r.player_count > prev) maxPerGame.set(key, r.player_count);
   }
+  let seats = 0;
+  for (const n of maxPerGame.values()) seats += n;
   return seats;
 }
 

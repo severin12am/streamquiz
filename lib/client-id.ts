@@ -13,16 +13,32 @@ const CLIENT_ID_KEY = 'whosmarter-client-id';
 const NAME_KEY      = 'whosmarter-player-name';
 const MAX_NAME_LEN  = 24;
 
+let memoryClientId = '';
+let memoryName = '';
+
 /** Stable id for THIS browser. Created once, then reused forever. */
 export function getClientId(): string {
   if (typeof window === 'undefined') return '';
-  let id = localStorage.getItem(CLIENT_ID_KEY);
+  let id: string | null = null;
+  try {
+    id = localStorage.getItem(CLIENT_ID_KEY);
+  } catch {
+    id = memoryClientId || null;
+  }
   if (!id) {
     id =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      memoryClientId ||
+      (typeof crypto !== 'undefined' && 'randomUUID' in crypto
         ? crypto.randomUUID()
-        : `c_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    localStorage.setItem(CLIENT_ID_KEY, id);
+        : `c_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+    memoryClientId = id;
+    try {
+      localStorage.setItem(CLIENT_ID_KEY, id);
+    } catch {
+      // Restricted storage mode — keep in memory for this tab session.
+    }
+  } else {
+    memoryClientId = id;
   }
   return id;
 }
@@ -30,12 +46,22 @@ export function getClientId(): string {
 /** Last display name this browser used (so we can prefill it). */
 export function getSavedName(): string {
   if (typeof window === 'undefined') return '';
-  return localStorage.getItem(NAME_KEY) ?? '';
+  try {
+    return localStorage.getItem(NAME_KEY) ?? memoryName;
+  } catch {
+    return memoryName;
+  }
 }
 
 export function saveName(name: string): void {
+  const trimmed = name.trim();
+  memoryName = trimmed;
   if (typeof window === 'undefined') return;
-  localStorage.setItem(NAME_KEY, name.trim());
+  try {
+    localStorage.setItem(NAME_KEY, trimmed);
+  } catch {
+    // Restricted storage mode — keep in memory only.
+  }
 }
 
 /** Best display name when a player should join without typing one. */

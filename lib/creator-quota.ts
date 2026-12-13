@@ -31,8 +31,8 @@ export interface QuotaSnapshot {
 const BASIC_MONTHLY_GAMES = PLANS.basic.monthlyQuizzes;
 const PREMIUM_MONTHLY_GAMES = PLANS.premium.monthlyQuizzes;
 
-function currentMonth(d = new Date()): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+export function currentUtcMonth(d = new Date()): string {
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
 function monthlyLimit(tier: QuotaTier): number | null {
@@ -53,7 +53,11 @@ export async function fetchTierFromRevenueCat(quotaKey: string): Promise<QuotaTi
   try {
     const res = await fetch(
       `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(quotaKey)}`,
-      { headers: { Authorization: `Bearer ${secret}` }, cache: 'no-store' },
+      {
+        headers: { Authorization: `Bearer ${secret}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(5_000),
+      },
     );
     if (!res.ok) return 'free';
     const data = (await res.json()) as {
@@ -81,17 +85,27 @@ interface QuotaRow {
 }
 
 async function readRow(supabase: SupabaseClient, quotaKey: string): Promise<QuotaRow> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('creator_quota')
     .select('free_used, monthly_used, month_key')
     .eq('quota_key', quotaKey)
     .maybeSingle();
-  const month = currentMonth();
+  if (error) throw error;
+  const month = currentUtcMonth();
   if (!data) return { free_used: 0, monthly_used: 0, month_key: month };
   if (data.month_key !== month) {
     return { free_used: data.free_used, monthly_used: 0, month_key: month };
   }
   return data as QuotaRow;
+}
+
+function isMissingRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42883' ||
+    err.code === 'PGRST202' ||
+    Boolean(err.message && /could not find the function/i.test(err.message))
+  );
 }
 
 /** Read-only quota check (no increment). For GET /api/quota. */
@@ -109,10 +123,10 @@ export async function getQuotaSnapshot(
 
 /**
  * Atomically check + consume one create. Returns null when quota is exceeded.
- * Call BEFORE generating AI questions / inserting the game row.
- *
- * Pass `presetTier` when the tier is already known (web users — resolved
- * from web_subscriptions); otherwise it is fetched from RevenueCat (iOS).
+ * Uses the atomic Postgres RPC `consume_create_quota` when deployed (v20),
+ * with a safe fallback when running against an older schema during rollout.
+ * Call BEFORE generating AI questions / inserting the game row, and call
+ * `refundCreateQuota` if downstream generation/insert fails.
  */
 export async function consumeCreateQuota(
   supabase: SupabaseClient,
@@ -121,13 +135,35 @@ export async function consumeCreateQuota(
 ): Promise<QuotaSnapshot | null> {
   if (!quotaKey) return null;
   const tier = presetTier ?? (await fetchTierFromRevenueCat(quotaKey));
-  const row = await readRow(supabase, quotaKey);
-  const month = currentMonth();
+  const month = currentUtcMonth();
   const monthly = monthlyLimit(tier);
+  const isPaid = monthly != null;
+  const limit = isPaid ? monthly : FREE_TRIAL_CREATES;
 
-  if (monthly != null) {
+  // 1. Atomic Postgres RPC path (immune to concurrent check-then-write races)
+  const rpcRes = await supabase.rpc('consume_create_quota', {
+    p_quota_key: quotaKey,
+    p_month_key: month,
+    p_is_paid: isPaid,
+    p_limit: limit,
+  });
+
+  if (!rpcRes.error && rpcRes.data != null) {
+    const row = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+    const allowed = Boolean((row as { allowed?: boolean } | null)?.allowed);
+    const used = Number((row as { used?: number } | null)?.used ?? 0);
+    if (!allowed) return null;
+    return snapshot(tier, used, limit);
+  }
+  if (rpcRes.error && !isMissingRpcError(rpcRes.error)) {
+    throw rpcRes.error;
+  }
+
+  // 2. Fallback path before v20 migration is applied
+  const row = await readRow(supabase, quotaKey);
+  if (isPaid) {
     const used = row.month_key === month ? row.monthly_used : 0;
-    if (used >= monthly) return null;
+    if (used >= limit) return null;
     const nextUsed = used + 1;
     const { error } = await supabase.from('creator_quota').upsert(
       {
@@ -140,10 +176,10 @@ export async function consumeCreateQuota(
       { onConflict: 'quota_key' },
     );
     if (error) throw error;
-    return snapshot(tier, nextUsed, monthly);
+    return snapshot(tier, nextUsed, limit);
   }
 
-  if (row.free_used >= FREE_TRIAL_CREATES) return null;
+  if (row.free_used >= limit) return null;
   const nextFree = row.free_used + 1;
   const { error } = await supabase.from('creator_quota').upsert(
     {
@@ -156,5 +192,49 @@ export async function consumeCreateQuota(
     { onConflict: 'quota_key' },
   );
   if (error) throw error;
-  return snapshot(tier, nextFree, FREE_TRIAL_CREATES);
+  return snapshot(tier, nextFree, limit);
+}
+
+/**
+ * Best-effort refund of one consumed create credit when AI generation or DB
+ * insert fails after `consumeCreateQuota` succeeded.
+ */
+export async function refundCreateQuota(
+  supabase: SupabaseClient,
+  quotaKey: string,
+  tier: QuotaTier,
+): Promise<void> {
+  if (!quotaKey) return;
+  const month = currentUtcMonth();
+  const isPaid = monthlyLimit(tier) != null;
+  try {
+    const rpcRes = await supabase.rpc('refund_create_quota', {
+      p_quota_key: quotaKey,
+      p_month_key: month,
+      p_is_paid: isPaid,
+    });
+    if (!rpcRes.error) return;
+    if (!isMissingRpcError(rpcRes.error)) {
+      console.warn('[creator-quota] refund RPC failed:', rpcRes.error.message);
+      return;
+    }
+
+    // Fallback before v20 SQL is deployed
+    const row = await readRow(supabase, quotaKey);
+    const nextFree = isPaid ? row.free_used : Math.max(0, row.free_used - 1);
+    const nextMonthly =
+      isPaid && row.month_key === month ? Math.max(0, row.monthly_used - 1) : row.monthly_used;
+    await supabase.from('creator_quota').upsert(
+      {
+        quota_key: quotaKey,
+        free_used: nextFree,
+        monthly_used: nextMonthly,
+        month_key: month,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'quota_key' },
+    );
+  } catch (err) {
+    console.warn('[creator-quota] refund failed:', err);
+  }
 }

@@ -84,9 +84,11 @@ function routeTelemetryRow(row: TelemetryPacketRow): { flowId: string; hops: str
       return { flowId: 'create', hops: create.hops };
     }
     case 'game_started':
-      return { flowId: 'play', hops: ['lobby', 'gamescreen', 'state'] };
+      return { flowId: 'play', hops: FLOW_BY_ID.play.hops };
     case 'player_joined':
-      return { flowId: 'public', hops: FLOW_BY_ID.public.hops };
+      return row.is_public
+        ? { flowId: 'public', hops: FLOW_BY_ID.public.hops }
+        : { flowId: 'join', hops: FLOW_BY_ID.join.hops };
     case 'checkout_started':
     case 'checkout_completed':
     case 'quota_exceeded':
@@ -97,7 +99,7 @@ function routeTelemetryRow(row: TelemetryPacketRow): { flowId: string; hops: str
       const pool = relayPool(row);
       const hops =
         pool === 'stun_only'
-          ? ['gamescreen', 'mesh', 'ice']
+          ? ['gamescreen', 'cameras', 'mesh', 'ice']
           : FLOW_BY_ID.webrtc.hops;
       return { flowId: 'webrtc', hops };
     }

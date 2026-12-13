@@ -30,10 +30,42 @@ interface BillingStatus {
   tier: 'free' | 'basic' | 'premium';
   status: string;
   hasStripeCustomer: boolean;
+  canSeeTestPlan?: boolean;
   quota: QuotaInfo;
 }
 
-type Banner = 'success' | 'activating' | 'cancelled' | null;
+type Banner = 'success' | 'activating' | 'timeout' | 'cancelled' | null;
+
+const PENDING_PLAN_KEY = 'whosmarter-pending-upgrade-plan';
+
+function readPendingPlan(): PaidPlan | null {
+  try {
+    const raw = sessionStorage.getItem(PENDING_PLAN_KEY);
+    return raw === 'basic' || raw === 'premium' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingPlan(plan: PaidPlan | 'test') {
+  try {
+    if (plan === 'basic' || plan === 'premium') {
+      sessionStorage.setItem(PENDING_PLAN_KEY, plan);
+    } else {
+      sessionStorage.removeItem(PENDING_PLAN_KEY);
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function clearPendingPlan() {
+  try {
+    sessionStorage.removeItem(PENDING_PLAN_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
 
 function priceLabel(cents: number): string {
   return `$${(cents / 100).toFixed(0)}`;
@@ -79,31 +111,42 @@ export default function UpgradePage() {
       const params = new URLSearchParams(window.location.search);
       const s = params.get('status');
       if (s === 'success') setBanner('activating');
-      else if (s === 'cancelled') setBanner('cancelled');
+      else if (s === 'cancelled') {
+        clearPendingPlan();
+        setBanner('cancelled');
+      }
       if (params.get('test') === '1') setShowTestPlan(true);
     }, 0);
     return () => clearTimeout(id);
   }, []);
 
   // Load status when signed in; after a successful payment keep polling
-  // until the webhook flips the tier (max ~30s).
+  // until the webhook activates the expected tier (~30s).
   useEffect(() => {
     if (authLoading || !accessToken) return;
 
     let attempts = 0;
     let cancelled = false;
+    const expectedPlan = banner === 'activating' ? readPendingPlan() : null;
 
     const load = async () => {
       const data = await fetchStatus();
       if (cancelled) return;
       if (banner === 'activating') {
-        if (data && data.tier !== 'free') {
+        const activated = expectedPlan
+          ? data?.tier === expectedPlan
+          : Boolean(data && data.tier !== 'free');
+        if (activated) {
+          clearPendingPlan();
           setBanner('success');
           return;
         }
         attempts += 1;
         if (attempts < 15) {
           pollTimer.current = setTimeout(load, 2000);
+        } else {
+          clearPendingPlan();
+          setBanner('timeout');
         }
       }
     };
@@ -120,7 +163,7 @@ export default function UpgradePage() {
     setError(null);
     if (!accessToken) {
       try {
-        await signInWithGoogle();
+        await signInWithGoogle('/upgrade');
       } catch {
         setError(t('billing.checkoutError'));
       }
@@ -139,6 +182,7 @@ export default function UpgradePage() {
       });
       const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
       if (!res.ok || !data.url) throw new Error(data.error ?? t('billing.checkoutError'));
+      savePendingPlan(plan);
       window.location.assign(data.url);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('billing.checkoutError'));
@@ -166,8 +210,9 @@ export default function UpgradePage() {
     }
   }
 
-  const tier = status?.tier ?? 'free';
-  const quota = status?.quota ?? null;
+  const activeStatus = accessToken ? status : null;
+  const tier = activeStatus?.tier ?? 'free';
+  const quota = activeStatus?.quota ?? null;
 
   const planCards: Array<{
     id: 'free' | PaidPlan | 'test';
@@ -193,15 +238,15 @@ export default function UpgradePage() {
       price: priceLabel(PLANS.premium.priceCents),
       includes: t('billing.quizzesPerMonth', { n: PLANS.premium.monthlyQuizzes }),
     },
-    // TEMPORARY: only shown via /upgrade?test=1 — see TEST_PLAN in
-    // lib/billing-plans.ts. Remove once Live Mode is verified.
-    ...(showTestPlan
+    // Only shown to explicitly allowlisted admin emails when ENABLE_TEST_PLAN=1
+    // on the server AND ?test=1 is present. Disabled for all public users.
+    ...(showTestPlan && activeStatus?.canSeeTestPlan
       ? [
           {
             id: 'test' as const,
             name: TEST_PLAN.name,
             price: priceLabel(TEST_PLAN.priceCents),
-            includes: 'Stripe Live Mode verification charge (temporary, not a real plan).',
+            includes: 'Stripe Live Mode verification charge (admin only).',
           },
         ]
       : []),
@@ -228,6 +273,23 @@ export default function UpgradePage() {
               <span className="w-4 h-4 rounded-full border-2 border-[var(--border-strong)] border-t-[var(--accent)] animate-spin" />
               {t('billing.paymentActivating')}
             </span>
+          </div>
+        )}
+        {banner === 'timeout' && (
+          <div
+            className="rounded-xl px-4 py-3 text-sm text-center flex flex-col items-center gap-2"
+            style={{ background: 'rgba(200,146,47,0.12)', border: '1px solid var(--gold)' }}
+          >
+            <span>
+              Your payment was received, but activation is taking longer than expected. Refresh in a moment or check again.
+            </span>
+            <button
+              type="button"
+              onClick={() => setBanner('activating')}
+              className="underline font-medium text-[var(--accent)]"
+            >
+              Check status again
+            </button>
           </div>
         )}
         {banner === 'success' && (
@@ -318,7 +380,7 @@ export default function UpgradePage() {
         </div>
 
         <div className="flex flex-col items-center gap-3">
-          {user && status?.hasStripeCustomer && (
+          {user && activeStatus?.hasStripeCustomer && (
             <button
               type="button"
               disabled={busyPlan !== null}

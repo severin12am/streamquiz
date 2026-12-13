@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOpsSecret } from '@/components/ops-map/useOpsSecret';
 import mapStyles from '@/components/ops-map/ops-map.module.css';
 import { buildDemoPackets } from '@/lib/ops-map/demo-packets';
@@ -23,57 +23,46 @@ const DEMO_PACKETS = buildDemoPackets();
 
 export default function TelemetryDashboardClient() {
   const [view, setView] = useState<'map' | 'numbers'>('numbers');
-  const { secret, draft, setDraft, unlocked, unlock } = useOpsSecret();
+  const { secret, draft, setDraft, unlocked, ready, error: authError, unlock, lock } = useOpsSecret();
   const [range, setRange] = useState<DashboardRangeDays>(30);
   const [stats, setStats] = useState<TelemetryDashboardStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const v = new URLSearchParams(window.location.search).get('view');
-    if (v === 'map') setView('map');
-    if (v === 'numbers') setView('numbers');
+    const syncViewFromUrl = () => {
+      const v = new URLSearchParams(window.location.search).get('view');
+      setView(v === 'map' ? 'map' : 'numbers');
+    };
+    syncViewFromUrl();
+    window.addEventListener('popstate', syncViewFromUrl);
+    return () => window.removeEventListener('popstate', syncViewFromUrl);
   }, []);
 
-  const load = useCallback(async (key: string, days: DashboardRangeDays) => {
-    if (!key) return;
-    try {
-      const res = await fetch(`/api/ops/telemetry?range=${days}`, {
-        headers: { 'X-Ops-Dashboard-Secret': key },
-        cache: 'no-store',
-      });
-      const body = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStats(null);
-        setError(typeof body.error === 'string' ? body.error : `HTTP ${res.status}`);
-        setHint(typeof body.hint === 'string' ? body.hint : null);
-        return;
-      }
-      setStats(body as TelemetryDashboardStats);
-      setError(null);
-      setHint(null);
-    } catch (err) {
-      setStats(null);
-      setError(err instanceof Error ? err.message : 'Network error');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!secret) return;
-    const ac = new AbortController();
-    fetch(`/api/ops/telemetry?range=${range}`, {
-      headers: { 'X-Ops-Dashboard-Secret': secret },
-      cache: 'no-store',
-      signal: ac.signal,
-    })
-      .then(async (res) => {
+  const load = useCallback(
+    async (key: string, days: DashboardRangeDays) => {
+      if (!key) return;
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      setLoading(true);
+      try {
+        const res = await fetch(`/api/ops/telemetry?range=${days}`, {
+          headers: { 'X-Ops-Dashboard-Secret': key },
+          cache: 'no-store',
+          signal: ac.signal,
+        });
         const body = await res.json().catch(() => ({}));
-        return { res, body };
-      })
-      .then(({ res, body }) => {
+        if (ac.signal.aborted) return;
+        if (res.status === 401) {
+          setStats(null);
+          setError(typeof body.error === 'string' ? body.error : 'Unauthorized');
+          setHint(typeof body.hint === 'string' ? body.hint : null);
+          lock();
+          return;
+        }
         if (!res.ok) {
           setStats(null);
           setError(typeof body.error === 'string' ? body.error : `HTTP ${res.status}`);
@@ -83,22 +72,47 @@ export default function TelemetryDashboardClient() {
         setStats(body as TelemetryDashboardStats);
         setError(null);
         setHint(null);
-      })
-      .catch((err: unknown) => {
+      } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
         setStats(null);
         setError(err instanceof Error ? err.message : 'Network error');
-      })
-      .finally(() => setLoading(false));
-    return () => ac.abort();
-  }, [secret, range]);
+      } finally {
+        if (abortRef.current === ac) {
+          setLoading(false);
+        }
+      }
+    },
+    [lock],
+  );
+
+  useEffect(() => {
+    if (!unlocked || !secret) return;
+    const timer = setTimeout(() => {
+      void load(secret, range);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      abortRef.current?.abort();
+    };
+  }, [unlocked, secret, range, load]);
 
   function onUnlock(e: React.FormEvent) {
     e.preventDefault();
+    setError(null);
+    setHint(null);
     unlock(draft);
   }
 
+  function handleSignOut() {
+    abortRef.current?.abort();
+    setStats(null);
+    setError(null);
+    setHint(null);
+    lock();
+  }
+
   if (!unlocked) {
+    const gateError = authError ?? error;
     return (
       <main className="ops-shell">
         <form className="ops-gate" onSubmit={onUnlock}>
@@ -116,11 +130,14 @@ export default function TelemetryDashboardClient() {
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               placeholder="OPS_DASHBOARD_SECRET"
+              disabled={!ready}
             />
           </label>
-          {error && <p className="ops-error">{error}</p>}
+          {gateError && <p className="ops-error">{gateError}</p>}
           {hint && <p className="ops-hint">{hint}</p>}
-          <button type="submit">Open dashboard</button>
+          <button type="submit" disabled={!ready}>
+            {ready ? 'Open dashboard' : 'Verifying…'}
+          </button>
         </form>
         <style jsx global>{opsStyles}</style>
       </main>
@@ -143,6 +160,7 @@ export default function TelemetryDashboardClient() {
         packets={packets}
         moduleHits={live.length > 0 ? stats?.moduleHits : undefined}
         banner={banner}
+        onSelectNumbers={() => setView('numbers')}
         kpis={
           stats
             ? [
@@ -174,6 +192,9 @@ export default function TelemetryDashboardClient() {
             </div>
             <button type="button" className={mapStyles.playBtn} onClick={() => void load(secret, range)}>
               {loading ? 'Loading…' : 'Refresh'}
+            </button>
+            <button type="button" className={mapStyles.playBtn} onClick={handleSignOut}>
+              Lock
             </button>
           </>
         }
@@ -207,6 +228,9 @@ export default function TelemetryDashboardClient() {
           </div>
           <button type="button" className="ghost" onClick={() => void load(secret, range)} disabled={loading}>
             {loading ? 'Loading…' : 'Refresh'}
+          </button>
+          <button type="button" className="ghost" onClick={handleSignOut}>
+            Lock
           </button>
           <nav className="ops-range" aria-label="Ops views">
             <Link href="/ops/studio">Studio</Link>

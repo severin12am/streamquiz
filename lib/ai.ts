@@ -64,6 +64,8 @@ const PROVIDERS: ProviderConfig[] = [
 
 // Cache one OpenAI client per provider (keyed by name) so we don't
 // rebuild it on every request.
+const AI_DEFAULT_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 18_000;
+
 const clientCache = new Map<string, OpenAI>();
 function clientFor(provider: ProviderConfig): OpenAI {
   const cached = clientCache.get(provider.name);
@@ -71,6 +73,8 @@ function clientFor(provider: ProviderConfig): OpenAI {
   const client = new OpenAI({
     apiKey: provider.apiKey!,
     baseURL: provider.baseURL,
+    timeout: AI_DEFAULT_TIMEOUT_MS,
+    maxRetries: 0,
   });
   clientCache.set(provider.name, client);
   return client;
@@ -85,6 +89,7 @@ export interface ChatResult {
 export interface ChatOptions {
   temperature?: number;
   maxTokens?: number;
+  timeoutMs?: number;
 }
 
 /**
@@ -97,7 +102,7 @@ export async function chatWithFallback(
   difficulty: Difficulty,
   options: ChatOptions = {},
 ): Promise<ChatResult> {
-  const { temperature = 0.8, maxTokens = 3000 } = options;
+  const { temperature = 0.8, maxTokens = 3000, timeoutMs = AI_DEFAULT_TIMEOUT_MS } = options;
   const errors: string[] = [];
   let configuredCount = 0;
 
@@ -108,12 +113,15 @@ export async function chatWithFallback(
 
     for (const model of provider.models(difficulty)) {
       try {
-        const completion = await client.chat.completions.create({
-          model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        });
+        const completion = await client.chat.completions.create(
+          {
+            model,
+            messages,
+            temperature,
+            max_tokens: maxTokens,
+          },
+          { timeout: timeoutMs },
+        );
         const content = completion.choices[0]?.message?.content ?? '';
         if (content.trim()) {
           return { content, provider: provider.name, model };
@@ -133,5 +141,6 @@ export async function chatWithFallback(
       'No AI provider configured. Set XAI_API_KEY (primary) and/or OPENAI_API_KEY (fallback).',
     );
   }
-  throw new Error(`All AI providers failed. ${errors.join(' | ')}`);
+  console.error('[ai] All AI providers failed:', errors.join(' | '));
+  throw new Error('Could not generate questions right now. Please try again.');
 }
