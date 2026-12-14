@@ -11,7 +11,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
-import { getQuotaSnapshot } from '@/lib/creator-quota';
+import { getQuotaSnapshot, RevenueCatLookupError } from '@/lib/creator-quota';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { isIosSecretSatisfied, isValidExternalQuotaKey } from '@/lib/server-auth';
 
@@ -57,6 +57,12 @@ export async function GET(req: NextRequest) {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[quota] Error:', message);
+    if (err instanceof RevenueCatLookupError) {
+      return NextResponse.json(
+        { error: 'Subscription lookup temporarily unavailable' },
+        { status: 503, headers: rateLimitHeaders(rl) },
+      );
+    }
     return NextResponse.json(
       { error: 'Failed to load quota' },
       { status: 500, headers: rateLimitHeaders(rl) },

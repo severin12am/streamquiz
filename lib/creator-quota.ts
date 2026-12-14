@@ -46,12 +46,24 @@ function snapshot(tier: QuotaTier, used: number, limit: number): QuotaSnapshot {
   return { allowed: remaining > 0, tier, used, limit, remaining };
 }
 
+/** Raised when RevenueCat REST lookup fails transiently (5xx / timeout / network). */
+export class RevenueCatLookupError extends Error {
+  readonly code = 'revenuecat_unavailable';
+  constructor(message = 'RevenueCat subscription lookup failed') {
+    super(message);
+    this.name = 'RevenueCatLookupError';
+  }
+}
+
 /** Resolve subscription tier from RevenueCat REST API (authoritative). */
 export async function fetchTierFromRevenueCat(quotaKey: string): Promise<QuotaTier> {
   const secret = process.env.REVENUECAT_SECRET_API_KEY?.trim();
-  if (!secret || !quotaKey) return 'free';
+  // Local device fallback keys cannot hold a RevenueCat subscription; skip the
+  // network call so we never create synthetic RC subscribers or 503 free users.
+  if (!secret || !quotaKey || /^device:/i.test(quotaKey)) return 'free';
+  let res: Response;
   try {
-    const res = await fetch(
+    res = await fetch(
       `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(quotaKey)}`,
       {
         headers: { Authorization: `Bearer ${secret}` },
@@ -59,23 +71,53 @@ export async function fetchTierFromRevenueCat(quotaKey: string): Promise<QuotaTi
         signal: AbortSignal.timeout(5_000),
       },
     );
-    if (!res.ok) return 'free';
-    const data = (await res.json()) as {
-      subscriber?: { entitlements?: Record<string, { expires_date?: string | null }> };
-    };
-    const entitlements = data.subscriber?.entitlements ?? {};
-    const active = (id: string) => {
-      const e = entitlements[id];
-      if (!e) return false;
-      if (!e.expires_date) return true;
-      return new Date(e.expires_date).getTime() > Date.now();
-    };
-    if (active('premium')) return 'premium';
-    if (active('basic')) return 'basic';
-    return 'free';
-  } catch {
-    return 'free';
+  } catch (err) {
+    throw new RevenueCatLookupError(
+      err instanceof Error ? err.message : 'RevenueCat request failed',
+    );
   }
+
+  // 404 simply means this anonymous user has never had a RevenueCat record yet.
+  if (res.status === 404) return 'free';
+  if (!res.ok) {
+    throw new RevenueCatLookupError(`RevenueCat returned HTTP ${res.status}`);
+  }
+
+  type RcEntitlement = {
+    expires_date?: string | null;
+    grace_period_expires_date?: string | null;
+  };
+  let data: {
+    subscriber?: { entitlements?: Record<string, RcEntitlement> };
+  };
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    throw new RevenueCatLookupError('RevenueCat returned invalid JSON');
+  }
+
+  const entitlements = data.subscriber?.entitlements ?? {};
+  // Normalize keys case-insensitively to match the iOS client (tolerate casing drift).
+  const normalized = new Map<string, RcEntitlement>();
+  for (const [key, val] of Object.entries(entitlements)) {
+    if (val) normalized.set(key.toLowerCase(), val);
+  }
+  const now = Date.now();
+  const active = (id: string) => {
+    const e = normalized.get(id);
+    if (!e) return false;
+    if (!e.expires_date) return true;
+    const exp = new Date(e.expires_date).getTime();
+    if (Number.isFinite(exp) && exp > now) return true;
+    if (e.grace_period_expires_date) {
+      const grace = new Date(e.grace_period_expires_date).getTime();
+      if (Number.isFinite(grace) && grace > now) return true;
+    }
+    return false;
+  };
+  if (active('premium')) return 'premium';
+  if (active('basic')) return 'basic';
+  return 'free';
 }
 
 interface QuotaRow {

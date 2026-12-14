@@ -6,6 +6,7 @@
 // Verifies the token against Supabase and returns the user, or null.
 // ============================================================
 
+import crypto from 'crypto';
 import type { NextRequest } from 'next/server';
 import type { SupabaseClient, User } from '@supabase/supabase-js';
 import { secretsMatch } from '@/lib/ops-dashboard-auth';
@@ -55,6 +56,7 @@ export async function getUserFromRequest(
  */
 export function isValidExternalQuotaKey(key: string): boolean {
   if (!key || key.length > 128) return false;
+  if (key === '.' || key === '..') return false;
   if (/^web:/i.test(key)) return false;
   return /^[a-zA-Z0-9_.:$@-]+$/.test(key);
 }
@@ -71,4 +73,36 @@ export function isIosSecretSatisfied(req: NextRequest): boolean {
   if (!expected) return true;
   const presented = req.headers.get('x-whosmarter-app-secret')?.trim() ?? '';
   return secretsMatch(presented, expected);
+}
+
+function hostTokenSigningSecret(): string {
+  return (
+    process.env.HOST_TOKEN_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    ''
+  );
+}
+
+/**
+ * Stateless per-game HMAC host capability token for anonymous/iOS hosts
+ * (`games.host_user_id IS NULL`). Returned by POST /api/create-game and
+ * verified via `X-Host-Token` on host-only endpoints (kick-player, PDF rematch).
+ */
+export function signHostToken(gameId: string): string | null {
+  const secret = hostTokenSigningSecret();
+  if (!secret || !gameId) return null;
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`host:${gameId}`)
+    .digest('hex');
+}
+
+export function verifyHostToken(
+  gameId: string,
+  presented: string | null | undefined,
+): boolean {
+  if (!presented || !gameId) return false;
+  const expected = signHostToken(gameId);
+  if (!expected) return false;
+  return secretsMatch(presented.trim(), expected);
 }

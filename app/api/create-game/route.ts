@@ -20,6 +20,7 @@ import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import {
   consumeCreateQuota,
   refundCreateQuota,
+  RevenueCatLookupError,
   type QuotaSnapshot,
   type QuotaTier,
 } from '@/lib/creator-quota';
@@ -28,6 +29,7 @@ import {
   inspectBearerAuth,
   isIosSecretSatisfied,
   isValidExternalQuotaKey,
+  signHostToken,
 } from '@/lib/server-auth';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { insertTelemetryEvent } from '@/lib/telemetry-server';
@@ -98,9 +100,18 @@ export async function POST(req: NextRequest) {
   let consumedQuotaKey: string | null = null;
   let consumedTier: QuotaTier | null = null;
 
+  let rawBody: unknown;
   try {
-    const body = await req.json();
+    rawBody = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
+  }
+  const body = rawBody as Record<string, unknown>;
 
+  try {
     // ---- 3. Validate ----
     const validation = validateConfig(body);
     if (!validation.ok) {
@@ -256,8 +267,16 @@ export async function POST(req: NextRequest) {
       after(() => notifyPublicGamesListingChanged());
     }
 
+    const hostToken = !hostUserId ? signHostToken(gameId) : null;
+
     return NextResponse.json(
-      { gameId, questions, provider, ...(quota ? { quota } : {}) },
+      {
+        gameId,
+        questions,
+        provider,
+        ...(quota ? { quota } : {}),
+        ...(hostToken ? { host_token: hostToken } : {}),
+      },
       { headers: rateLimitHeaders(rl) },
     );
   } catch (err) {
@@ -266,6 +285,12 @@ export async function POST(req: NextRequest) {
     }
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[create-game] Error:', message);
+    if (err instanceof RevenueCatLookupError) {
+      return NextResponse.json(
+        { error: 'Subscription verification temporarily unavailable. Please try again.' },
+        { status: 503, headers: rateLimitHeaders(rl) },
+      );
+    }
     return NextResponse.json(
       { error: 'Failed to create the quiz. Please try again.' },
       { status: 500, headers: rateLimitHeaders(rl) },
