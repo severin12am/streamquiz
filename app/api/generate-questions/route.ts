@@ -16,6 +16,7 @@ import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import {
   consumeCreateQuota,
   refundCreateQuota,
+  RevenueCatLookupError,
   type QuotaSnapshot,
   type QuotaTier,
 } from '@/lib/creator-quota';
@@ -24,6 +25,7 @@ import {
   inspectBearerAuth,
   isIosSecretSatisfied,
   isValidExternalQuotaKey,
+  verifyHostToken,
 } from '@/lib/server-auth';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { isPdfTopic } from '@/lib/pdf-source';
@@ -86,9 +88,18 @@ export async function POST(req: NextRequest) {
   let consumedQuotaKey: string | null = null;
   let consumedTier: QuotaTier | null = null;
 
+  let rawBody: unknown;
   try {
-    const body = (await req.json()) as Record<string, unknown>;
+    rawBody = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400, headers: rateLimitHeaders(rl) });
+  }
+  const body = rawBody as Record<string, unknown>;
 
+  try {
     // ---- 2. PDF rematch: load stored source_text server-side with host auth check ----
     const gameId = typeof body.game_id === 'string' ? body.game_id.trim() : '';
     if (gameId && !body.source_text) {
@@ -110,13 +121,31 @@ export async function POST(req: NextRequest) {
           ? (row as { host_user_id: string }).host_user_id
           : null;
 
-      // Prevent cross-game PDF exfiltration: if the game belongs to a web host,
-      // ONLY that authenticated host may load its stored PDF excerpt.
-      if (gameHostUserId && gameHostUserId !== hostUserId) {
-        return NextResponse.json(
-          { error: 'Not authorized to regenerate this quiz.' },
-          { status: 403, headers: rateLimitHeaders(rl) },
-        );
+      // Prevent cross-game PDF exfiltration: web games require matching host JWT;
+      // anonymous/iOS games verify signed `X-Host-Token` when presented (or
+      // always when REQUIRE_IOS_HOST_TOKEN === '1').
+      if (gameHostUserId) {
+        if (gameHostUserId !== hostUserId) {
+          return NextResponse.json(
+            { error: 'Not authorized to regenerate this quiz.' },
+            { status: 403, headers: rateLimitHeaders(rl) },
+          );
+        }
+      } else if (row) {
+        const hostToken = req.headers.get('x-host-token')?.trim() ?? '';
+        if (hostToken) {
+          if (!verifyHostToken(gameId, hostToken)) {
+            return NextResponse.json(
+              { error: 'Not authorized to regenerate this quiz.' },
+              { status: 403, headers: rateLimitHeaders(rl) },
+            );
+          }
+        } else if (process.env.REQUIRE_IOS_HOST_TOKEN?.trim() === '1') {
+          return NextResponse.json(
+            { error: 'Not authorized to regenerate this quiz.' },
+            { status: 403, headers: rateLimitHeaders(rl) },
+          );
+        }
       }
 
       // Check private `game_sources` table first (v20), falling back to legacy `games.source_text`.
@@ -203,6 +232,12 @@ export async function POST(req: NextRequest) {
     }
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.error('[generate-questions] Error:', message);
+    if (err instanceof RevenueCatLookupError) {
+      return NextResponse.json(
+        { error: 'Subscription verification temporarily unavailable. Please try again.' },
+        { status: 503, headers: rateLimitHeaders(rl) },
+      );
+    }
     after(() => insertTelemetryEvent({ event: 'create_failed', platform, status: 'generate' }));
     return NextResponse.json(
       { error: 'Failed to generate questions. Please try again.' },

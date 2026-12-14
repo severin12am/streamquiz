@@ -8,6 +8,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
+import { isGeographyTopic } from '@/lib/geography/types';
 import { MAX_PLAYERS } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -83,6 +84,11 @@ export async function GET(req: NextRequest) {
       counts.set(gid, (counts.get(gid) ?? 0) + 1);
     }
 
+    const clientPlatform = req.headers.get('x-whosmarter-client')?.trim().toLowerCase();
+    const hideGeography =
+      clientPlatform === 'ios' &&
+      req.headers.get('x-whosmarter-supports-geo')?.trim() !== '1';
+
     const now = Date.now();
     const list: PublicGameSummary[] = rows
       .map((g) => {
@@ -100,6 +106,7 @@ export async function GET(req: NextRequest) {
         };
       })
       .filter((g) => {
+        if (hideGeography && isGeographyTopic(g.topic)) return false;
         if (g.player_count >= MAX_PLAYERS) return false;
         // Hide abandoned 0-player ghost lobbies after 2 minutes.
         if (g.player_count === 0) {

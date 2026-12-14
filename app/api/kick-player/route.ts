@@ -7,7 +7,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
-import { inspectBearerAuth } from '@/lib/server-auth';
+import { inspectBearerAuth, verifyHostToken } from '@/lib/server-auth';
 import { enforce, rateLimitHeaders } from '@/lib/rate-limit';
 import { isUuid } from '@/lib/telemetry-shared';
 
@@ -80,13 +80,23 @@ export async function POST(req: NextRequest) {
       // guest in the room receives the host's `client_id` via `players`.
       authorized = auth.status === 'valid' && auth.user.id === hostUserId;
     } else {
-      // Anonymous / iOS game (no host_user_id): preserve iOS app compatibility.
-      authorized = Boolean(
-        hostClientId &&
-          hostRow &&
-          (hostRow as { client_id: string }).client_id === hostClientId &&
-          (hostRow as { role: string }).role === 'host',
-      );
+      // Anonymous / iOS game (no host_user_id): prefer signed `X-Host-Token`
+      // (issued to the creator in POST /api/create-game on iOS >= 1.0.14).
+      // Fall back to hostClientId only while REQUIRE_IOS_HOST_TOKEN !== '1'
+      // so live iOS 1.0.13 clients keep working during rollout.
+      const hostToken = req.headers.get('x-host-token')?.trim() ?? '';
+      if (hostToken) {
+        authorized = verifyHostToken(gameId, hostToken);
+      } else if (process.env.REQUIRE_IOS_HOST_TOKEN?.trim() === '1') {
+        authorized = false;
+      } else {
+        authorized = Boolean(
+          hostClientId &&
+            hostRow &&
+            (hostRow as { client_id: string }).client_id === hostClientId &&
+            (hostRow as { role: string }).role === 'host',
+        );
+      }
     }
 
     if (!authorized) {
