@@ -258,7 +258,8 @@ export async function updateGameGuarded(
   return Array.isArray(data) && data.length > 0;
 }
 
-// Explicit columns so client reads never pull legacy `source_text` over the wire.
+// Explicit columns matching `interface Game` (lib/types.ts) so client reads
+// never pull legacy `source_text` or dead 2-player columns over the wire.
 const GAME_SELECT_COLUMNS = [
   'id',
   'created_at',
@@ -275,29 +276,8 @@ const GAME_SELECT_COLUMNS = [
   'current_question_index',
   'phase',
   'phase_deadline',
-  'buzz_player',
-  'buzz_time',
-  'host_score',
-  'player_score',
-  'current_transcript',
-  'host_transcript',
-  'player_transcript',
-  'host_correct',
-  'player_correct',
-  'host_done',
-  'player_done',
-  'mc_answer_index',
-  'host_mc_index',
-  'player_mc_index',
   'answer_correct',
-  'is_steal',
-  'first_answerer',
-  'streak_host',
-  'streak_player',
   'last_points',
-  'last_scorer',
-  'rematch_host',
-  'rematch_player',
   'host_user_id',
 ].join(',');
 
@@ -312,6 +292,18 @@ export async function fetchGame(gameId: string): Promise<Game | null> {
     .single();
 
   if (error) {
+    if (error.code === '42703') {
+      const fallback = await supabase
+        .from('games')
+        .select('*')
+        .eq('id', gameId)
+        .single();
+      if (!fallback.error && fallback.data) {
+        const row = { ...(fallback.data as Record<string, unknown>) };
+        delete row.source_text;
+        return row as unknown as Game;
+      }
+    }
     console.error('[WhoSmarter] fetchGame error:', error.message);
     return null;
   }
