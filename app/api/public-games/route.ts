@@ -15,7 +15,7 @@ export const dynamic = 'force-dynamic';
 
 const LIMIT = Number(process.env.RL_PUBLIC_GAMES_LIMIT) || 30;
 const WINDOW_MS = Number(process.env.RL_PUBLIC_GAMES_WINDOW_MS) || 60_000;
-const STALE_HOURS = 6;
+const STALE_MINUTES = 15;
 const LIST_LIMIT = 30;
 const FETCH_LIMIT = 100;
 const EMPTY_GHOST_GRACE_MS = 2 * 60_000;
@@ -43,7 +43,7 @@ export async function GET(req: NextRequest) {
 
   try {
     const admin = getSupabaseAdmin();
-    const cutoff = new Date(Date.now() - STALE_HOURS * 60 * 60 * 1000).toISOString();
+    const cutoff = new Date(Date.now() - STALE_MINUTES * 60 * 1000).toISOString();
 
     const { data: games, error } = await admin
       .from('games')

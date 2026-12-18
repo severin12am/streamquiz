@@ -1,0 +1,18 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appID": "W3Q4C7B2JQ.com.severin.whosmarter",
+        "appIDs": ["W3Q4C7B2JQ.com.severin.whosmarter"],
+        "paths": ["/game/*"],
+        "components": [
+          {
+            "/": "/game/*",
+            "comment": "Open WhoSmarter quiz rooms directly in the iOS app"
+          }
+        ]
+      }
+    ]
+  }
+}

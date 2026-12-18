@@ -9,3 +9,11 @@
 # Netlify auto-detects Next.js output; this plugin handles App Router + API routes.
 [[plugins]]
   package = "@netlify/plugin-nextjs"
+
+# Universal Links (iOS): extensionless AASA file MUST be served as application/json.
+[[headers]]
+  for = "/.well-known/apple-app-site-association"
+  [headers.values]
+    Content-Type = "application/json"
+    Cache-Control = "public, max-age=3600"
+

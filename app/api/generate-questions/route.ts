@@ -15,6 +15,7 @@ import { validateConfig, generateQuestions } from '@/lib/question-generator';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
 import {
   consumeCreateQuota,
+  parseExpectedPaidTier,
   refundCreateQuota,
   RevenueCatLookupError,
   type QuotaSnapshot,
@@ -206,7 +207,8 @@ export async function POST(req: NextRequest) {
           { status: 400, headers: rateLimitHeaders(rl) },
         );
       }
-      quota = await consumeCreateQuota(admin, rawQuotaKey);
+      const expectedTier = parseExpectedPaidTier(req.headers.get('x-expected-tier'));
+      quota = await consumeCreateQuota(admin, rawQuotaKey, undefined, expectedTier);
       if (!quota) {
         after(() => insertTelemetryEvent({ event: 'quota_exceeded', platform, status: 'rematch' }));
         return NextResponse.json(
