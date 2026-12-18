@@ -46,6 +46,21 @@ function snapshot(tier: QuotaTier, used: number, limit: number): QuotaSnapshot {
   return { allowed: remaining > 0, tier, used, limit, remaining };
 }
 
+const TIER_RANK: Record<QuotaTier, number> = {
+  free: 0,
+  basic: 1,
+  premium: 2,
+};
+
+export function parseExpectedPaidTier(
+  raw: string | null | undefined,
+): Exclude<QuotaTier, 'free'> | undefined {
+  const v = raw?.trim().toLowerCase();
+  if (v === 'premium') return 'premium';
+  if (v === 'basic') return 'basic';
+  return undefined;
+}
+
 /** Raised when RevenueCat REST lookup fails transiently (5xx / timeout / network). */
 export class RevenueCatLookupError extends Error {
   readonly code = 'revenuecat_unavailable';
@@ -55,12 +70,10 @@ export class RevenueCatLookupError extends Error {
   }
 }
 
-/** Resolve subscription tier from RevenueCat REST API (authoritative). */
-export async function fetchTierFromRevenueCat(quotaKey: string): Promise<QuotaTier> {
-  const secret = process.env.REVENUECAT_SECRET_API_KEY?.trim();
-  // Local device fallback keys cannot hold a RevenueCat subscription; skip the
-  // network call so we never create synthetic RC subscribers or 503 free users.
-  if (!secret || !quotaKey || /^device:/i.test(quotaKey)) return 'free';
+async function fetchTierFromRevenueCatOnce(
+  quotaKey: string,
+  secret: string,
+): Promise<QuotaTier> {
   let res: Response;
   try {
     res = await fetch(
@@ -120,6 +133,25 @@ export async function fetchTierFromRevenueCat(quotaKey: string): Promise<QuotaTi
   return 'free';
 }
 
+/** Resolve subscription tier from RevenueCat REST API (authoritative). */
+export async function fetchTierFromRevenueCat(
+  quotaKey: string,
+  expectedPaidTier?: Exclude<QuotaTier, 'free'>,
+): Promise<QuotaTier> {
+  const secret = process.env.REVENUECAT_SECRET_API_KEY?.trim();
+  // Local device fallback keys cannot hold a RevenueCat subscription; skip the
+  // network call so we never create synthetic RC subscribers or 503 free users.
+  if (!secret || !quotaKey || /^device:/i.test(quotaKey)) return 'free';
+
+  const first = await fetchTierFromRevenueCatOnce(quotaKey, secret);
+  if (expectedPaidTier && TIER_RANK[first] < TIER_RANK[expectedPaidTier]) {
+    // One short retry absorbs StoreKit -> RevenueCat propagation lag right after purchase.
+    await new Promise((r) => setTimeout(r, 2_500));
+    return fetchTierFromRevenueCatOnce(quotaKey, secret);
+  }
+  return first;
+}
+
 interface QuotaRow {
   free_used: number;
   monthly_used: number;
@@ -174,9 +206,10 @@ export async function consumeCreateQuota(
   supabase: SupabaseClient,
   quotaKey: string,
   presetTier?: QuotaTier,
+  expectedPaidTier?: Exclude<QuotaTier, 'free'>,
 ): Promise<QuotaSnapshot | null> {
   if (!quotaKey) return null;
-  const tier = presetTier ?? (await fetchTierFromRevenueCat(quotaKey));
+  const tier = presetTier ?? (await fetchTierFromRevenueCat(quotaKey, expectedPaidTier));
   const month = currentUtcMonth();
   const monthly = monthlyLimit(tier);
   const isPaid = monthly != null;
