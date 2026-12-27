@@ -8,6 +8,13 @@ const INDEXNOW_ENDPOINT = "https://api.indexnow.org/indexnow";
 /** Stable public pages from the sitemap (not ephemeral /game/ rooms). */
 export const PUBLIC_SITE_URLS = [
   `${SITE_ORIGIN}/`,
+  `${SITE_ORIGIN}/party-trivia-app`,
+  `${SITE_ORIGIN}/multiplayer-trivia-with-friends`,
+  `${SITE_ORIGIN}/ai-quiz-generator`,
+  `${SITE_ORIGIN}/game-night-quiz`,
+  `${SITE_ORIGIN}/geography-quiz`,
+  `${SITE_ORIGIN}/pdf-to-quiz`,
+  `${SITE_ORIGIN}/how-it-works`,
   `${SITE_ORIGIN}/upgrade`,
   `${SITE_ORIGIN}/support`,
   `${SITE_ORIGIN}/privacy`,

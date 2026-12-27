@@ -3,6 +3,13 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { LocaleProvider } from "@/context/LocaleProvider";
 import { AuthProvider } from "@/context/AuthProvider";
 import SiteFooter from "@/components/SiteFooter";
+import {
+  APP_STORE_ID,
+  HOME_DESCRIPTION,
+  HOME_TITLE,
+  SITE_NAME,
+  SITE_URL,
+} from "@/lib/seo/site";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -16,8 +23,24 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "WhoSmarter — Live Quiz Show",
-  description: "Real-time multiplayer quiz show — who’s smarter?",
+  metadataBase: new URL(SITE_URL),
+  title: HOME_TITLE,
+  description: HOME_DESCRIPTION,
+  applicationName: SITE_NAME,
+  itunes: { appId: APP_STORE_ID },
+  openGraph: {
+    title: HOME_TITLE,
+    description: HOME_DESCRIPTION,
+    url: SITE_URL,
+    siteName: SITE_NAME,
+    locale: "en_US",
+    type: "website",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: HOME_TITLE,
+    description: HOME_DESCRIPTION,
+  },
   // Quiz content can be in ANY language (it matches the chosen topic), while
   // the page declares lang="en". Mobile Chrome would otherwise auto-translate
   // the "foreign" text and mangle questions, options and player names
