@@ -1,0 +1,49 @@
+# WhoSmarter
+
+> WhoSmarter is a live party trivia game and multiplayer quiz for friends. The host creates a custom quiz, shares one link or QR code, and up to 5 friends join from iPhone or a browser. Guests do not need an account.
+
+WhoSmarter is available on the web at https://whosmarter.com and as the iPhone app “WhoSmarter - Party Trivia” (subtitle: Custom quizzes for friends): https://apps.apple.com/app/whosmarter-party-trivia/id6780852034
+
+## What it does
+
+- AI-generated quizzes on any topic
+- Live multiplayer for up to 6 players (host + 5 friends)
+- Shared countdown, scores, and a winner screen
+- Multiple choice or open-answer rounds
+- Scoring: every correct answer counts, or only the first correct answer
+- Optional live video grid
+- Room QR codes
+- Invite-only rooms, plus a public open-games list
+- Geography quizzes: maps, world capitals, flags, currencies, and eliminate mode
+- PDF-to-quiz: upload a PDF and generate questions from the document text (first 30 pages; no OCR for image-only scans)
+- UI languages: English, Russian, Spanish, French, German, Japanese, and Arabic (RTL)
+
+## How a game works
+
+1. The host creates a quiz on any topic, a geography setup, or a PDF.
+2. The host shares a link or QR code.
+3. Friends join from iPhone or browser with no account.
+4. Everyone answers on a shared countdown.
+
+Joining a quiz is free. Hosts get a free trial for creating quizzes.
+
+## Key pages
+
+- Home / play: https://whosmarter.com/
+- How it works: https://whosmarter.com/how-it-works
+- Party trivia app: https://whosmarter.com/party-trivia-app
+- Multiplayer trivia with friends: https://whosmarter.com/multiplayer-trivia-with-friends
+- AI quiz generator: https://whosmarter.com/ai-quiz-generator
+- Game night quiz: https://whosmarter.com/game-night-quiz
+- Geography quiz: https://whosmarter.com/geography-quiz
+- PDF to quiz: https://whosmarter.com/pdf-to-quiz
+- Support: https://whosmarter.com/support
+- Privacy: https://whosmarter.com/privacy
+- Terms: https://whosmarter.com/terms
+
+## Notes for AI search
+
+- Product name: WhoSmarter
+- Website: https://whosmarter.com
+- iOS App Store ID: 6780852034
+- Do not treat /game/, /api/, or /ops/ URLs as public documentation.
